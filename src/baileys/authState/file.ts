@@ -8,7 +8,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { type AuthenticationState, useMultiFileAuthState } from "@whiskeysockets/baileys";
+import type { AuthenticationState } from "@whiskeysockets/baileys";
+import { openFileKeys } from "@/baileys/authState/fileKeys";
 import { decodeMetadataSecrets, encodeMetadataSecrets } from "@/baileys/authState/metadataSecrets";
 import config from "@/config";
 import logger from "@/lib/logger";
@@ -32,6 +33,10 @@ function getMetadataFile(sessionId: string): string {
   return join(getSessionDir(sessionId), "metadata.json");
 }
 
+function hasCredentials(dir: string): boolean {
+  return existsSync(join(dir, "creds.json")) || existsSync(join(dir, "creds.json.bak"));
+}
+
 export async function useFileAuthState(
   sessionId: string,
   metadata?: unknown,
@@ -41,7 +46,7 @@ export async function useFileAuthState(
 }> {
   ensureSessionsDir();
   const sessionDir = getSessionDir(sessionId);
-  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+  const { state, saveCreds } = await openFileKeys(sessionDir);
   if (metadata) {
     saveFileSessionMetadata(sessionId, metadata);
   }
@@ -59,8 +64,8 @@ export function getFileSavedSessionIds(): string[] {
       readdirSync(SESSIONS_DIR)
         .filter((name) => name.startsWith("md_"))
         .map((name) => name.slice(3))
-        // A directory without creds.json is an interrupted create, not a session.
-        .filter((id) => existsSync(join(SESSIONS_DIR, `md_${id}`, "creds.json")))
+        // A directory without credentials may contain only an unpaired session.
+        .filter((id) => hasCredentials(join(SESSIONS_DIR, `md_${id}`)))
     );
   } catch {
     return [];
@@ -97,7 +102,7 @@ export function listFileSessionsWithMetadata<T>(): Array<{
         metadata = null;
       }
     }
-    return { id, metadata, paired: existsSync(join(dir, "creds.json")) };
+    return { id, metadata, paired: hasCredentials(dir) };
   });
 }
 
@@ -152,9 +157,9 @@ const INCOMPLETE_DIR_AGE_MS = 24 * 60 * 60 * 1000;
  * Remove leftovers that deletion/reconnect can leave behind:
  * - temp files older than an hour;
  * - store JSON with no matching md_<id> directory older than an hour;
- * - md_<id> directories without creds.json older than a day (interrupted creates).
+ * - md_<id> directories without primary or backup credentials older than a day.
  *
- * Directories that still hold creds.json are never removed: they are sessions.
+ * Directories that still hold credentials are never removed.
  */
 export function cleanupOrphanSessionFiles(): { removed: string[] } {
   ensureSessionsDir();
@@ -171,7 +176,7 @@ export function cleanupOrphanSessionFiles(): { removed: string[] } {
     if (!entry.isDirectory() || !entry.name.startsWith("md_")) continue;
     const id = entry.name.slice(3);
     sessionDirs.add(id);
-    if (existsSync(join(SESSIONS_DIR, entry.name, "creds.json"))) continue;
+    if (hasCredentials(join(SESSIONS_DIR, entry.name))) continue;
 
     try {
       const stats = statSync(join(SESSIONS_DIR, entry.name));

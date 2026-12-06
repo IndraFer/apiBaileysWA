@@ -37,6 +37,7 @@ const {
   MAX_CONCURRENT_SENDS,
   BAILEYS_LOG_LEVEL,
   BAILEYS_CLIENT_VERSION,
+  BAILEYS_AUTO_CONNECT,
   MAX_RETRIES,
   RECONNECT_INTERVAL,
   IGNORE_GROUP_MESSAGES,
@@ -317,6 +318,7 @@ const config = {
   baileys: {
     logLevel: (BAILEYS_LOG_LEVEL || "warn") as LevelWithSilentOrString,
     clientVersion: BAILEYS_CLIENT_VERSION || "default",
+    autoConnect: BAILEYS_AUTO_CONNECT !== "false",
     maxRetries: MAX_RETRIES ? Number(MAX_RETRIES) : 5,
     reconnectInterval: RECONNECT_INTERVAL ? Number(RECONNECT_INTERVAL) : 5000,
     ignoreGroupMessages: IGNORE_GROUP_MESSAGES === "true",

@@ -36,6 +36,7 @@ async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = fa
   });
   const sent: string[] = [];
   const socket = {
+    destroy: async () => {},
     presenceSubscribe: async (_jid: string) => {},
     sendMessage: async (jid: string, _message?: unknown, options?: { messageId?: string }) => {
       sent.push(jid);

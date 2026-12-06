@@ -290,6 +290,8 @@ export class BaileysConnection {
   private authResult: AuthStateResult | null = null;
   private store: MemoryStore;
   private reconnectCount = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private closing: Promise<void> | null = null;
   private clearOnlinePresenceTimeout: ReturnType<typeof setTimeout> | null = null;
   /** Goes offline entirely after a quiet period, like closing the app. */
   private presenceIdleTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -425,7 +427,7 @@ export class BaileysConnection {
   }
 
   async connect(): Promise<{ qrCode?: string; pairingCode?: string }> {
-    if (this.socket) return {};
+    if (this.socket || this.closing) return {};
 
     // Single source of truth: reuse getSessionMetadata() so per-number config
     // (autoReply, routing, ai) is never dropped/overwritten on reconnect.
@@ -454,9 +456,15 @@ export class BaileysConnection {
 
     // Load store from file
     await this.store.readFromFile();
+    if (this.closing) return {};
 
+    const { autoConnect } = config.baileys;
+    let socket: ReturnType<typeof makeWASocket>;
     try {
-      this.socket = makeWASocket({
+      socket = makeWASocket({
+        autoConnect,
+        // Explicit startup must not enable a second reconnect loop.
+        ...(!autoConnect ? { reconnect: false } : {}),
         version,
         printQRInTerminal: false,
         auth: {
@@ -481,35 +489,59 @@ export class BaileysConnection {
       return {};
     }
 
-    this.store.bind(this.socket.ev);
+    this.socket = socket;
+    this.store.bind(socket.ev);
     this.addEventListeners(saveCreds);
 
-    // Handle pairing code
-    if (this.options.usePairingCode && this.options.phoneNumber && !state.creds.registered) {
-      if (!state.creds.account) {
-        // Wait for the first QR to be generated before requesting pairing code
-        await new Promise<void>((resolve) => {
-          this.socket?.ev.on("connection.update", (update) => {
-            if (update.qr) resolve();
-          });
-        });
-        const code = await this.socket.requestPairingCode(this.options.phoneNumber);
-        this._pairingCode = code;
-        return { pairingCode: code };
-      }
+    const phoneNumber = this.options.phoneNumber;
+    const firstQr =
+      this.options.usePairingCode && phoneNumber && !state.creds.registered && !state.creds.account
+        ? socket
+            .waitForConnectionUpdate(async (update) => Boolean(update.qr))
+            .then(
+              () => true,
+              () => false, // The close handler owns retries if no QR arrived.
+            )
+        : null;
+    if (!autoConnect) this.startSocket(socket);
+
+    if (phoneNumber && firstQr && (await firstQr) && this.socket === socket) {
+      const code = await socket.requestPairingCode(phoneNumber);
+      if (this.socket !== socket) return {};
+      this._pairingCode = code;
+      return { pairingCode: code };
     }
 
     return {};
   }
 
+  private startSocket(socket: ReturnType<typeof makeWASocket>) {
+    // connect() waits for login, which may need a QR or pairing code first.
+    void socket
+      .connect()
+      .catch(async (error: Error) => {
+        // A normal connection failure has already emitted 'close'. If startup
+        // failed before that event, close the socket through the same path.
+        if (this.socket === socket) await socket.end(error);
+      })
+      .catch((error) => {
+        logger.error(
+          "[%s] Socket startup cleanup failed: %s",
+          this.sessionId,
+          errorToString(error),
+        );
+      });
+  }
+
   private addEventListeners(saveCreds: () => Promise<void>) {
     if (!this.socket) return;
+    const socket = this.socket;
 
-    this.socket.ev.on("creds.update", saveCreds);
+    socket.ev.on("creds.update", saveCreds);
 
-    // Connection events
-    this.socket.ev.on("connection.update", async (update) => {
-      await this.handleConnectionUpdate(update);
+    // Ignore updates emitted by a socket that is already being disposed.
+    socket.ev.on("connection.update", async (update) => {
+      if (this.socket === socket) await this.handleConnectionUpdate(update);
     });
 
     // Message events
@@ -694,9 +726,14 @@ export class BaileysConnection {
           this.reconnectCount,
           config.baileys.maxRetries,
         );
+        const socket = this.socket;
         this.socket = null;
-        setTimeout(
+        // With explicit startup, a transport close leaves the Baileys socket alive.
+        await socket?.destroy();
+        if (this.closing) return;
+        this.reconnectTimer = setTimeout(
           () => {
+            this.reconnectTimer = null;
             this.connect().catch((err) => {
               recordReconnectFailure();
               logger.error("[%s] Reconnection failed: %s", this.sessionId, errorToString(err));
@@ -2165,13 +2202,25 @@ export class BaileysConnection {
   // Lifecycle
   // ──────────────────────────────────────
 
-  private async close() {
-    if (this.authResult?.clearState) {
-      await this.authResult.clearState();
+  private close(): Promise<void> {
+    this.closing ??= this.closeResources();
+    return this.closing;
+  }
+
+  private async closeResources() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    const socket = this.socket;
     this.socket = null;
     this._isConnected = false;
     this.reconnectCount = 0;
+    this.stopDigestSweep();
+    await socket?.destroy();
+    if (this.authResult?.clearState) {
+      await this.authResult.clearState();
+    }
     if (this.clearOnlinePresenceTimeout) {
       clearTimeout(this.clearOnlinePresenceTimeout);
       this.clearOnlinePresenceTimeout = null;

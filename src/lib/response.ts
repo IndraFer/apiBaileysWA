@@ -1,4 +1,5 @@
-import type { Context } from "hono";
+import type { Context, TypedResponse } from "hono";
+import type { JSONParsed } from "hono/utils/types";
 import config from "@/config";
 import { publicErrorMessage } from "@/lib/errorMessage";
 import logger from "@/lib/logger";
@@ -71,7 +72,12 @@ export interface ErrorExtra {
   retryable?: boolean;
 }
 
-export function success<T>(c: Context, data?: T, message = "Success", status = 200) {
+export function success<T>(
+  c: Context,
+  data?: T,
+  message = "Success",
+  status = 200,
+): Response & TypedResponse<JSONParsed<ApiResponse<T>>, 200, "json"> {
   const body: ApiResponse<T> = {
     success: true,
     message,

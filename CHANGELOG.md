@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-06
+
+### Added
+
+- Add `BAILEYS_AUTO_CONNECT` (default `true`). Set it to `false` for explicit socket startup after listener registration. The gateway manages retries in both modes.
+
+### Changed
+
+- Upgrade Baileys from `7.0.0-rc14` to `7.1.0` and replace the deprecated file-auth helper with a compatible adapter that can recover from `.bak` records. Keep existing credentials, file paths, and the Redis backend; no SQLite migration is required.
+
+### Fixed
+
+- Give the shared JSON success helper an explicit return type to prevent TypeScript error `TS7056`. The HTTP response is unchanged.
+
 ## [2.0.4] - 2026-11-25
 
 ### Fixed

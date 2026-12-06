@@ -841,6 +841,14 @@ from moving the store when Redis comes back: sessions written during an outage
 stay where they were written. If the recorded backend is `redis` and Redis is
 unreachable, startup fails instead of falling back to files.
 
+**Existing credentials stay in place on upgrade to Baileys 7.1.0.** The gateway's
+file adapter uses the same `sessions/md_<id>/` paths and Baileys JSON format.
+It writes records by atomic replacement and can read the previous `.bak` copy
+when the primary is missing or unreadable as JSON. If neither copy is usable,
+restore a known-good backup before attempting to pair again. Do not share a
+file-backed session directory between gateway processes. The Redis backend is
+unchanged; neither backend requires SQLite or re-pairing for this upgrade.
+
 **Switching backends requires confirmation.** Change `AUTH_STATE_BACKEND` to the
 new value and set `AUTH_STATE_SWITCH_CONFIRM=true` for one start. The app then
 records the new backend and starts with the (empty) new store so you can re-link
@@ -1764,6 +1772,7 @@ baileys-wa-api/
 | `REDIS_URL`                               | `redis://localhost:6379`         | Redis connection URL                                                     |
 | `REDIS_PASSWORD`                          | —                                | Redis password                                                           |
 | `BAILEYS_LOG_LEVEL`                       | `warn`                           | Baileys internal log level                                               |
+| `BAILEYS_AUTO_CONNECT`                     | `true`                           | Set `false` to open the socket explicitly after the gateway registers its listeners. Both modes connect on session startup and use the gateway's retry settings. |
 | `MAX_RETRIES`                             | `5`                              | Max reconnection attempts                                                |
 | `RECONNECT_INTERVAL`                      | `5000`                           | Reconnection delay (ms)                                                  |
 | `MAX_SESSIONS`                            | `50`                             | Maximum concurrent WhatsApp sessions                                     |
