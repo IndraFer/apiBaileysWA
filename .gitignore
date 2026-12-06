@@ -2,19 +2,22 @@
 *.md
 !README.md
 !CHANGELOG.md
-REFERENCES/
-memorypedia/
 .memorypedia/
+memorypedia/
 data/
 media/
 uploads/
 sessions/
+REFERENCES/
 
 # === Coding Agent Harness ===
 .agent*/
 .pi*/
+.hermes*/
+.mercury*/
 .claude*/
 .codex*/
+.gemini*/
 
 # === Environment / Config ===
 .env
@@ -23,6 +26,19 @@ sessions/
 .env.*.local
 *.env
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.join-secret
+*credentials*
+*-credentials.json
+service-account*.json
+data/
+instance/
+uploads/
+backups/
+dumps/
 
 # === Logs ===
 logs/
@@ -48,6 +64,9 @@ build/
 
 # === Database ===
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
 *.sqlite3
 *.sql.gz
 *.backup.sql
@@ -76,6 +95,7 @@ pip-delete-this-directory.txt
 .coverage.*
 htmlcov/
 .pytest_cache/
+.ruff_cache/
 .cache/
 nosetests.xml
 coverage.xml
@@ -114,6 +134,7 @@ lib-cov/
 web_modules/
 jspm_packages/
 build/Release
+public/vendor/
 bower_components/
 .grunt
 serverless/
@@ -145,8 +166,8 @@ Homestead.json
 Homestead.yaml
 
 # === Docker ===
-Dockerfile.*
-docker-compose.*
+# Dockerfile & docker-compose SENGAJA tidak di-ignore: keduanya bagian dari
+# hasil kerja (penerapan on-premise) dan wajib ikut ter-commit.
 .dockerenv
 !.dockerignore
 
