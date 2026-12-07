@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-07
+
+### Added
+
+- Show persistent **Needs Human**, **Human Handling**, **Waiting for Staff**, and **Overdue** states in Chat Rooms. Staff can choose **Resolve & Resume AI** separately from sending a reply.
+- Add private per-account **Pin Chat** and **Unpin Chat** actions without changing WhatsApp pins.
+- Add optional Handover Auto-Resume at 3, 6, 12, or 24 hours (Off by default). A handover without a staff reply never auto-resolves. An unanswered follow-up reaches Overdue at half the chosen duration, then waits the full duration. Exact text-only `terima kasih` and `makasih` do not reset this timing.
+
+### Changed
+
+- **Breaking:** `POST /chats/:sessionId/handoff` opens a persistent hold and returns `pausedUntil: null`. Legacy pause settings are reminders, not release deadlines. Resolution does not replay old messages.
+- **Breaking:** After resolution, webhook agent replies for that room must include `sourceTimestamp` copied from the inbound agent payload's `timestamp` to distinguish a fresh request from a delayed reply.
+
 ## [2.1.0] - 2026-12-06
 
 ### Added
