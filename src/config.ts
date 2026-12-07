@@ -436,7 +436,7 @@ const config = {
     maxBatchMessages: ROUTING_MAX_BATCH_MESSAGES ? Number(ROUTING_MAX_BATCH_MESSAGES) : 8,
     /** How long a conversation stays human-owned after human activity. */
     humanIdleMs: ROUTING_HUMAN_IDLE_MS ? Number(ROUTING_HUMAN_IDLE_MS) : 900000,
-    /** Pause applied when the AI requests a human takeover. */
+    /** Overdue reminder for a new handover; this does not release the AI hold. */
     handoffPauseMs: ROUTING_HANDOFF_PAUSE_MS ? Number(ROUTING_HANDOFF_PAUSE_MS) : 1800000,
   },
 

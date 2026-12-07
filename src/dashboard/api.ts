@@ -82,10 +82,19 @@ import {
 } from "@/services/autoReply";
 import { getAvatar } from "@/services/avatarCache";
 import { listBroadcastJobs } from "@/services/broadcastQueue";
+import {
+  type ChatHandover,
+  chatHandoverStatus,
+  handoverDeadlines,
+  isChatRoomJid,
+  readChatRoomWork,
+  setChatRoomPin,
+} from "@/services/chatRoomWork";
 import { applyBackup, buildBackup } from "@/services/dataMigration";
 import { getHealthSnapshot } from "@/services/healthMetrics";
 import { listTakeovers } from "@/services/manualTakeover";
 import { readDailyHistory } from "@/services/metricsHistory";
+import { resolveRoutingConfig } from "@/services/routing";
 import {
   clearDeadLetters,
   type DeadLetterEntry,
@@ -1706,7 +1715,105 @@ dashboardApi.get("/sessions/:sessionId/chats", async (c) => {
       .getStore()
       .getChatList(isGroup)
       .filter((chat) => !selfIds.has(normalizeChatJid(chat.id)));
-    return c.json({ success: true, data: chats });
+    const roomState = chatRoomListState(session, getDashboardUserPayload(c).sub, isGroup, selfIds);
+    return c.json({ success: true, data: chats, roomState });
+  } catch (err) {
+    return error(c, (err as Error).message, 500);
+  }
+});
+
+function chatRoomListState(
+  session: ReturnType<typeof connectionManager.getSession>,
+  userId: string,
+  isGroup: boolean,
+  selfIds: Set<string>,
+) {
+  const { handovers, pins } = readChatRoomWork(session.sessionId);
+  const store = session.getStore();
+  const hours = resolveRoutingConfig(session.getOptions().routing).handoverAutoResumeHours;
+  const state: Record<
+    string,
+    { pinned?: true; handover?: Omit<ChatHandover, "jid"> & ReturnType<typeof handoverDeadlines> }
+  > = {};
+  const visibleJid = (id: string) => {
+    const jid = store.canonicalRoomJid(id);
+    return isChatRoomJid(jid) && jid.endsWith("@g.us") === isGroup && !selfIds.has(jid) ? jid : "";
+  };
+  for (const pin of pins) {
+    if (pin.userId !== userId) continue;
+    const jid = visibleJid(pin.jid);
+    if (jid) state[jid] = { pinned: true };
+  }
+  for (const handover of handovers) {
+    if (handover.status === "resolved") continue;
+    const jid = visibleJid(handover.jid);
+    if (!jid || state[jid]?.handover) continue;
+    const active = chatHandoverStatus(session.sessionId, roomJids(jid, store)).active;
+    if (!active) continue;
+    const { status, requestedAt, remindAt, lastHumanReplyAt, lastInboundAt } = active;
+    state[jid] = {
+      ...state[jid],
+      handover: {
+        status,
+        requestedAt,
+        remindAt,
+        lastHumanReplyAt,
+        lastInboundAt,
+        ...handoverDeadlines(active, hours),
+      },
+    };
+  }
+  return state;
+}
+
+dashboardApi.post("/sessions/:sessionId/chats/:jid/pin", async (c) => {
+  const denied = requireCapability(c, "viewChats");
+  if (denied) return denied;
+  const sessionId = c.req.param("sessionId");
+  const sessionDenied = requireSessionAccess(c, sessionId);
+  if (sessionDenied) return sessionDenied;
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.pinned !== "boolean") return error(c, "Pinned must be a boolean", 400);
+
+  try {
+    const session = connectionManager.getSession(sessionId);
+    const rawJid = c.req.param("jid");
+    const jid = session.getStore().canonicalRoomJid(rawJid);
+    if (!isChatRoomJid(jid)) return error(c, "Invalid chat room", 400);
+    setChatRoomPin(
+      sessionId,
+      getDashboardUserPayload(c).sub,
+      jid,
+      roomJids(rawJid, session.getStore()),
+      body.pinned,
+    );
+    return c.json({ success: true, data: { jid, pinned: body.pinned } });
+  } catch (err) {
+    return error(c, (err as Error).message, 400);
+  }
+});
+
+dashboardApi.post("/sessions/:sessionId/chats/:jid/handover/:action{claim|resolve}", async (c) => {
+  const denied = requireCapability(c, "replyIncoming");
+  if (denied) return denied;
+  const sessionId = c.req.param("sessionId");
+  const sessionDenied = requireSessionAccess(c, sessionId);
+  if (sessionDenied) return sessionDenied;
+  const body = await c.req.json().catch(() => null);
+  if (!Number.isSafeInteger(body?.requestedAt) || body.requestedAt <= 0) {
+    return error(c, "A handover request timestamp is required", 400);
+  }
+  try {
+    const session = connectionManager.getSession(sessionId);
+    const jid = c.req.param("jid");
+    if (!isChatRoomJid(session.getStore().canonicalRoomJid(jid)))
+      return error(c, "Invalid chat room", 400);
+    const resolve = c.req.param("action") === "resolve";
+    const updated = resolve
+      ? session.resolveHandover(jid, body.requestedAt)
+      : session.claimHandover(jid, body.requestedAt);
+    if (!updated) return error(c, "Handover has changed. Refresh the chat and try again.", 409);
+    return c.json({ success: true, message: resolve ? "Handover resolved" : "Handover claimed" });
   } catch (err) {
     return error(c, (err as Error).message, 500);
   }
@@ -1871,6 +1978,7 @@ dashboardApi.post("/sessions/:sessionId/chats/send-text", async (c) => {
       }
     }
 
+    const replyStartedAt = Date.now();
     const result = await session.sendMessage(
       jid,
       {
@@ -1886,7 +1994,7 @@ dashboardApi.post("/sessions/:sessionId/chats/send-text", async (c) => {
     // human-activity detection, so the pause has to be recorded explicitly.
     let pausedUntil: number | null = null;
     try {
-      pausedUntil = session.pauseForHumanActivity(jid);
+      if (result) pausedUntil = session.pauseForHumanActivity(jid, replyStartedAt);
     } catch {
       /* pausing is best-effort; the message was already sent */
     }

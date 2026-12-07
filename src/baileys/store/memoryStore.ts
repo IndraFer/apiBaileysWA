@@ -283,7 +283,7 @@ export class MemoryStore extends EventEmitter {
   }
 
   /** Prefer the PN form for a direct room; groups keep their own JID. */
-  private canonicalRoomJid(rawJid: string, altJid?: string | null): string {
+  canonicalRoomJid(rawJid: string, altJid?: string | null): string {
     try {
       const jid = jidNormalizedUser(rawJid);
       if (jid.endsWith("@g.us")) return jid;

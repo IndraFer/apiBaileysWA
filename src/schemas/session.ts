@@ -74,6 +74,7 @@ export const routingConfigSchema = z
     maxBatchMessages: z.number().int().min(1).max(50).optional(),
     humanIdleMs: z.number().int().min(60000).max(86400000).optional(),
     handoffPauseMs: z.number().int().min(60000).max(86400000).optional(),
+    handoverAutoResumeHours: z.literal([0, 3, 6, 12, 24]).optional(),
   })
   .strict();
 

@@ -992,7 +992,13 @@ function asStringList(value: unknown): string[] {
 export async function sweepGroupDigests(
   sessionId: string,
   ai: ResolvedAiConfig,
-  overrides?: { idleMs?: number; minMessages?: number; maxPerDay?: number; model?: string },
+  overrides?: {
+    idleMs?: number;
+    minMessages?: number;
+    maxPerDay?: number;
+    model?: string;
+    canGenerate?: (jid: string) => boolean;
+  },
   now = Date.now(),
 ): Promise<void> {
   if (!config.aiMemory.enabled) return;
@@ -1053,6 +1059,7 @@ export async function sweepGroupDigests(
         continue;
       }
 
+      if (overrides?.canGenerate && !overrides.canGenerate(conversationId)) continue;
       const changed = await runGroupDigest(sessionId, conversationId, ai, now, overrides?.model);
       if (changed) {
         logger.debug("[aiMemory] digest updated for %s", conversationId);

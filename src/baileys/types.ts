@@ -52,8 +52,10 @@ export interface RoutingConfig {
   maxBatchMessages?: number;
   /** How long a conversation stays human-owned after human activity. */
   humanIdleMs?: number;
-  /** Pause applied when the AI asks for a human takeover. */
+  /** Legacy setting: the overdue reminder, never an automatic release. */
   handoffPauseMs?: number;
+  /** Inactivity after a staff reply; 0 disables automatic resolution. */
+  handoverAutoResumeHours?: 0 | 3 | 6 | 12 | 24;
 }
 
 /**

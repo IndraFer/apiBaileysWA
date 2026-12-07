@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import type { BaileysEventMap, WAMessage } from "@whiskeysockets/baileys";
+import type { BaileysEventMap, ConnectionState, WAMessage } from "@whiskeysockets/baileys";
 import { sign } from "hono/jwt";
 import { BaileysConnection } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
@@ -11,6 +11,7 @@ import dashboardApi from "@/dashboard/api";
 import agentRoutes from "@/routes/agent";
 import chatRoutes from "@/routes/chat";
 import type { ResolvedSendMessageConfig } from "@/services/aiSendTool";
+import { deleteChatRoomWork, resetChatRoomWorkCache } from "@/services/chatRoomWork";
 import type { ConversationRouter, RouterGeneration } from "@/services/conversationRouter";
 import { clearTakeover } from "@/services/manualTakeover";
 
@@ -53,6 +54,8 @@ async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = fa
     }) => Promise<RouterGeneration>;
     sendToWebhook: () => Promise<string>;
     humanizeReadStep: () => Promise<void>;
+    sweepHandovers: () => void;
+    handleConnectionUpdate: (update: Partial<ConnectionState>) => Promise<void>;
     handleMessagesUpsert: (payload: BaileysEventMap["messages.upsert"]) => Promise<void>;
     runAiSendTool: (
       payload: { receiver?: string; text: string },
@@ -74,11 +77,17 @@ async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = fa
     await session.destroy();
     for (const jid of [phone, lid, other]) clearTakeover(id, jid);
     rmSync(`sessions/md_${id}`, { recursive: true, force: true });
+    deleteChatRoomWork(id);
   });
   const token = await sign(
     { sub: "operator", username: "operator", role: "admin" },
     config.dashboard.jwtSecret,
   );
+  const dashboard = (path = "", init: RequestInit = {}) =>
+    dashboardApi.request(`/sessions/${id}/chats${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, ...init.headers },
+    });
   const takeover = async (method = "POST") => {
     const response = await dashboardApi.request(`/sessions/${id}/chats/${phone}/takeover`, {
       method,
@@ -118,6 +127,9 @@ async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = fa
     receive,
     tool,
     dashboardReply,
+    dashboard,
+    sweep: () => inbound.sweepHandovers(),
+    finishSync: () => inbound.handleConnectionUpdate({ receivedPendingNotifications: true }),
     generate,
     flush,
   };
@@ -293,7 +305,7 @@ test("an API send echo does not trigger the human idle timer even before the sen
   expect(f.session.aiPending).toBe(1);
 });
 
-test("human handover uses the configured timer, drops the pending batch and honors an explicit duration", async () => {
+test("handover survives the reminder and a reload, requires resolution, and does not replay old work", async () => {
   const f = await fixture(routingOptions);
   const clock = fakeClock();
   const enabled = spyOn(connectionManager, "hasSession").mockReturnValue(true);
@@ -316,20 +328,172 @@ test("human handover uses the configured timer, drops the pending batch and hono
   expect(f.session.aiPending).toBe(1);
   const result = await handoff();
   expect(result.status).toBe(200);
-  expect((await result.json()).data.pausedUntil).toBe(clock.start + handoffPauseMs);
-  expect(f.session.humanOwnedUntil(lid)).toBe(clock.start + handoffPauseMs);
+  expect((await result.json()).data).toMatchObject({
+    pausedUntil: null,
+    remindAt: clock.start + handoffPauseMs,
+  });
+  const roomStatus = async () => (await (await f.dashboard()).json()).roomState[phone]?.handover;
+  expect(await roomStatus()).toMatchObject({
+    status: "needs_human",
+    requestedAt: clock.start,
+    overdueAt: clock.start + handoffPauseMs,
+  });
+  expect((await roomStatus()).autoResumeAt).toBeUndefined();
   expect(f.session.aiPending).toBe(0);
   await f.receive(message(lid, { locationMessage: {} }));
   expect(f.sent).toEqual([]);
   clock.advance(handoffPauseMs);
+  resetChatRoomWorkCache();
+  expect(await roomStatus()).toMatchObject({ status: "needs_human", requestedAt: clock.start });
+  expect((await (await handoff(3)).json()).data.remindAt).toBe(clock.start + handoffPauseMs);
+  spyOn(f.socket, "sendMessage").mockRejectedValueOnce(new Error("Fixture delivery failed"));
+  expect((await f.dashboardReply(lid)).status).toBe(500);
+  expect((await roomStatus()).status).toBe("needs_human");
+  expect((await f.dashboardReply(lid)).status).toBe(200);
+  expect((await roomStatus()).status).toBe("handling");
+
+  const lateWebhook = Promise.withResolvers<string>();
+  f.webhook.mockReturnValueOnce(lateWebhook.promise);
+  const late = f.receive(message(lid, { conversation: "Received before resolution" }));
+  const resolve = (requestedAt: number) =>
+    f.dashboard(`/${lid}/handover/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestedAt }),
+    });
+  expect((await resolve(clock.start - 1)).status).toBe(409);
+  expect((await resolve(clock.start)).status).toBe(200);
+  lateWebhook.resolve("failed");
+  await late;
+  await f.flush(lid);
+  expect(await roomStatus()).toBeUndefined();
+  expect(f.generate).not.toHaveBeenCalled();
+  expect(f.sent).toEqual([lid]);
+  expect(() => f.session.assertAgentTurnAllowed(phone, clock.start)).toThrow();
+  clock.advance(handoffPauseMs + 1_000);
+  expect(() => f.session.assertAgentTurnAllowed(phone, Date.now())).not.toThrow();
+  const delayed = message(lid, { conversation: "Stamped in the resolution second" });
+  delayed.messageTimestamp = (clock.start + handoffPauseMs) / 1000;
+  await f.receive(delayed);
   await f.flush(lid);
   expect(f.generate).not.toHaveBeenCalled();
   await f.receive(message(lid, { conversation: "Fresh after handover" }));
   await f.flush(lid);
   expect(f.generate.mock.calls.map(([input]) => input.texts)).toEqual([["Fresh after handover"]]);
-  const override = await handoff(3);
-  expect(override.status).toBe(200);
-  expect((await override.json()).data.pausedUntil).toBe(clock.start + handoffPauseMs + 180_000);
+});
+
+test("opt-in auto-resume waits through the overdue grace period without sliding for new messages", async () => {
+  const f = await fixture({
+    ...routingOptions,
+    routing: { ...routingOptions.routing, handoverAutoResumeHours: 3 },
+  });
+  const clock = fakeClock();
+  const threeHours = 3 * 3_600_000;
+  const state = async () => (await (await f.dashboard()).json()).roomState[phone]?.handover;
+  const requested = f.session.requestHandover(phone);
+  expect(
+    (
+      await f.dashboard(`/${lid}/handover/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requestedAt: requested.requestedAt }),
+      })
+    ).status,
+  ).toBe(200);
+  clock.advance(threeHours + 1000);
+  f.sweep();
+  expect(await state()).toMatchObject({
+    status: "handling",
+    overdueAt: clock.start + threeHours / 2,
+  });
+  expect((await state()).autoResumeAt).toBeUndefined();
+  await f.receive(operatorMessage(lid));
+  expect((await state()).lastHumanReplyAt).toBeUndefined(); // A reconnect can replay past own sends.
+  await f.finishSync();
+  await f.receive(operatorMessage(lid));
+  expect((await state()).lastHumanReplyAt).toBe(Date.now());
+  const firstQuestion = threeHours + 2000;
+  clock.advance(firstQuestion);
+  await f.receive(message(lid, { conversation: "Terima kasih!" }));
+  expect((await state()).waitingSince).toBeUndefined();
+  await f.receive(message(lid, { conversation: "Terima kasih, tapi paket saya belum sampai." }));
+  expect(await state()).toMatchObject({
+    waitingSince: clock.start + firstQuestion,
+    overdueAt: clock.start + firstQuestion + threeHours / 2,
+    autoResumeAt: clock.start + firstQuestion + threeHours / 2 + threeHours,
+  });
+  const due = firstQuestion + threeHours / 2 + threeHours;
+  clock.advance(due - 1000);
+  await f.receive(message(lid));
+  resetChatRoomWorkCache();
+  f.sweep();
+  expect((await state()).waitingSince).toBe(clock.start + firstQuestion);
+  clock.advance(due);
+  f.sweep();
+  expect(await state()).toBeUndefined();
+  expect(f.generate).not.toHaveBeenCalled();
+  expect(f.sent).toEqual([]);
+});
+
+test("staff reply resets the waiting clock; exact closing phrases do not reset it", async () => {
+  const f = await fixture({
+    ...routingOptions,
+    routing: { ...routingOptions.routing, handoverAutoResumeHours: 3 },
+  });
+  const clock = fakeClock();
+  const threeHours = 3 * 3_600_000;
+  await f.finishSync();
+  f.session.requestHandover(phone);
+  await f.receive(operatorMessage(lid));
+  clock.advance(1000);
+  await f.receive(message(lid));
+  clock.advance(2000);
+  await f.receive(operatorMessage(lid));
+  clock.advance(3000);
+  await f.receive(message(lid, { extendedTextMessage: { text: "  MAKASIH!! " } }));
+  const state = (await (await f.dashboard()).json()).roomState[phone].handover;
+  expect(state.waitingSince).toBeUndefined();
+  expect(state.autoResumeAt).toBe(clock.start + 2000 + threeHours);
+  clock.advance(2000 + threeHours);
+  f.sweep();
+  expect((await (await f.dashboard()).json()).roomState[phone]).toBeUndefined();
+  expect(f.generate).not.toHaveBeenCalled();
+});
+
+test("dashboard pins are alias-aware and private to the signed-in dashboard account", async () => {
+  const f = await fixture();
+  const changePin = (jid: string, pinned: boolean) =>
+    f.dashboard(`/${encodeURIComponent(jid)}/pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned }),
+    });
+  const pin = await changePin(lid, true);
+  expect(pin.status).toBe(200);
+  resetChatRoomWorkCache();
+  expect((await (await f.dashboard()).json()).roomState[phone]).toEqual({ pinned: true });
+  const coworker = await sign(
+    { sub: "coworker", username: "coworker", role: "admin" },
+    config.dashboard.jwtSecret,
+  );
+  const otherView = await f.dashboard("", { headers: { Authorization: `Bearer ${coworker}` } });
+  expect(otherView.status).toBe(200);
+  expect((await otherView.json()).roomState[phone]).toBeUndefined();
+  const unassigned = await sign(
+    { sub: randomUUID(), username: "unassigned", role: "assistant" },
+    config.dashboard.jwtSecret,
+  );
+  expect(
+    (
+      await f.dashboard(`/${lid}/pin`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${unassigned}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: false }),
+      })
+    ).status,
+  ).toBe(403);
+  expect((await changePin(phone, false)).status).toBe(200);
+  expect((await (await f.dashboard()).json()).roomState[phone]).toBeUndefined();
 });
 
 test("dashboard takeover blocks AI queueing for the same contact under its LID", async () => {
@@ -426,11 +590,11 @@ test("agent replies with a bare number are refused while the room is held", asyn
     config.ai.serviceToken = token;
     config.auth.globalToken = globalToken;
   });
-  const reply = (receiver = "628111001001") =>
+  const reply = (receiver = "628111001001", sourceTimestamp?: number) =>
     agentRoutes.request(`/${f.id}/reply`, {
       method: "POST",
       headers: { Authorization: "Bearer fixture-agent-token", "Content-Type": "application/json" },
-      body: JSON.stringify({ receiver, message: { text: "Agent reply" } }),
+      body: JSON.stringify({ receiver, message: { text: "Agent reply" }, sourceTimestamp }),
     });
   await f.takeover();
   expect((await reply()).status).toBe(409);
@@ -458,4 +622,17 @@ test("agent replies with a bare number are refused while the room is held", asyn
   await f.takeover("DELETE");
   expect((await reply()).status).toBe(200);
   expect(f.sent).toEqual([phone]);
+
+  const clock = fakeClock();
+  const handover = f.session.requestHandover(phone);
+  const during = await reply(lid, clock.start);
+  expect(during.status).toBe(409);
+  expect((await during.json()).data.humanOwnedUntil).toBeNull();
+  clock.advance(1000);
+  expect(f.session.resolveHandover(phone, handover.requestedAt)).toBe(true);
+  clock.advance(2000);
+  expect((await reply(lid)).status).toBe(409);
+  expect((await reply(lid, clock.start)).status).toBe(409);
+  expect((await reply(lid, Date.now())).status).toBe(200);
+  expect(f.sent).toEqual([phone, lid]);
 });

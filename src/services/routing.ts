@@ -18,6 +18,7 @@ export interface ResolvedRouting {
   maxBatchMessages: number;
   humanIdleMs: number;
   handoffPauseMs: number;
+  handoverAutoResumeHours: NonNullable<RoutingConfig["handoverAutoResumeHours"]>;
 }
 
 /** Merge per-number overrides over the global env defaults. */
@@ -32,6 +33,7 @@ export function resolveRoutingConfig(override?: RoutingConfig): ResolvedRouting 
     maxBatchMessages: stored.maxBatchMessages ?? config.routing.maxBatchMessages,
     humanIdleMs: stored.humanIdleMs ?? config.routing.humanIdleMs,
     handoffPauseMs: stored.handoffPauseMs ?? config.routing.handoffPauseMs,
+    handoverAutoResumeHours: stored.handoverAutoResumeHours ?? 0,
   };
 }
 

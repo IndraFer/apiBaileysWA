@@ -6,7 +6,7 @@ import type {
   WAMessage,
 } from "@whiskeysockets/baileys";
 import { Hono } from "hono";
-import { BaileysNotConnectedError } from "@/baileys/connection";
+import { BaileysNotConnectedError, HumanTakeoverError } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
 import { downloadMediaFromMessages } from "@/baileys/helpers/downloadMedia";
 import type { BroadcastMessage } from "@/baileys/types";
@@ -39,6 +39,8 @@ import {
   getBroadcastJob,
   listBroadcastJobs,
 } from "@/services/broadcastQueue";
+import { handoverDeadlines } from "@/services/chatRoomWork";
+import { resolveRoutingConfig } from "@/services/routing";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
 const chatRoutes = new Hono();
@@ -120,17 +122,21 @@ chatRoutes.post("/:sessionId/send", sessionValidator, sendRateLimit, async (c) =
     // human claim, and this is how an operator can find it.
     try {
       const session = connectionManager.getSession(sessionId);
-      const ownedUntil = session.humanOwnedUntil(receiver);
-      if (ownedUntil > Date.now()) {
+      const jid = receiver.includes("@")
+        ? receiver
+        : isGroup
+          ? formatGroup(receiver)
+          : formatPhone(receiver);
+      session.assertAutomationAllowed(jid);
+    } catch (err) {
+      if (err instanceof HumanTakeoverError) {
         logger.debug(
-          "[Send] %s is human-owned until %s but a message arrived on the generic route; webhook agents should use /agent/%s/reply",
+          "[Send] %s is human-owned but a message arrived on the generic route; webhook agents should use /agent/%s/reply",
           receiver,
-          new Date(ownedUntil).toISOString(),
           sessionId,
         );
       }
-    } catch {
-      /* the send below reports the real error */
+      // The send below reports connection or transport errors.
     }
 
     const result = await sendMessageHandler(sessionId, { receiver, message, isGroup, quoted });
@@ -517,9 +523,8 @@ chatRoutes.post("/:sessionId/download-media", sessionValidator, async (c) => {
 /**
  * POST /chats/:sessionId/handoff
  *
- * AI -> human takeover. Pausing a conversation stops the AI from answering it
- * for `pauseMinutes` (defaults to the session's configured handoff duration).
- * Pending replies are discarded, including when the AI window is open.
+ * Open a persistent handover and discard pending replies. The legacy
+ * `pauseMinutes` field controls the overdue reminder, not when AI may resume.
  */
 chatRoutes.post("/:sessionId/handoff", sessionValidator, async (c) => {
   const parsed = handoffSchema.safeParse(await c.req.json().catch(() => ({})));
@@ -531,14 +536,26 @@ chatRoutes.post("/:sessionId/handoff", sessionValidator, async (c) => {
     const reason = parsed.data.reason ?? "ai_handoff";
     const receiver = conversationId.trim();
     const jid = /^\+?\d+$/.test(receiver) ? formatPhone(receiver) : receiver;
-    const result = session.pauseAi(
+    const handover = session.requestHandover(
       jid,
       pauseMinutes === undefined ? undefined : pauseMinutes * 60_000,
-      reason,
     );
-    return success(c, { ...result, reason }, "AI paused for this conversation");
+    const { handoverAutoResumeHours } = resolveRoutingConfig(session.getOptions().routing);
+    const { overdueAt, autoResumeAt } = handoverDeadlines(handover, handoverAutoResumeHours);
+    return success(
+      c,
+      {
+        pausedUntil: null,
+        status: handover.status,
+        requestedAt: handover.requestedAt,
+        remindAt: overdueAt ?? null,
+        autoResumeAt: autoResumeAt ?? null,
+        reason,
+      },
+      "Handover is open",
+    );
   } catch (err) {
-    return error(c, (err as Error).message, 404);
+    return error(c, (err as Error).message, 400);
   }
 });
 

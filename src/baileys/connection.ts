@@ -62,6 +62,16 @@ import {
   staticWindowMatches,
 } from "@/services/autoReply";
 import {
+  chatHandoverStatus,
+  handoverDeadlines,
+  isChatRoomJid,
+  isHandoverClosingText,
+  noteChatHandoverActivity,
+  readChatRoomWork,
+  requestChatHandover,
+  resolveChatHandover,
+} from "@/services/chatRoomWork";
+import {
   ConversationRouter,
   type ConversationRouterOptions,
   type RouterGeneration,
@@ -117,8 +127,11 @@ export class BaileysNotConnectedError extends Error {
 }
 
 export class HumanTakeoverError extends Error {
-  constructor(readonly until: number) {
-    super("Human takeover is active for this conversation");
+  constructor(
+    readonly until: number | null,
+    message = "Human takeover is active for this conversation",
+  ) {
+    super(message);
   }
 }
 
@@ -318,6 +331,7 @@ export class BaileysConnection {
   private lidReconcileInFlight: Promise<void> | null = null;
   /** Periodic group digest sweep; only runs when the session enables it. */
   private digestTimer: ReturnType<typeof setInterval> | null = null;
+  private handoverTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(sessionId: string, options: SessionOptions) {
     this.sessionId = sessionId;
@@ -694,6 +708,12 @@ export class BaileysConnection {
 
   private async handleConnectionUpdate(update: Partial<ConnectionState>) {
     const { connection, lastDisconnect, qr } = update;
+    if (update.receivedPendingNotifications && !this.handoverTimer) {
+      // Offline notifications have been flushed. Never auto-close based on
+      // the saved last reply before WhatsApp has delivered the backlog.
+      this.handoverTimer = setInterval(() => this.sweepHandovers(), 30_000);
+      this.handoverTimer.unref?.();
+    }
 
     if (connection === "open") {
       this._isConnected = true;
@@ -711,6 +731,7 @@ export class BaileysConnection {
       this.lidResolved.clear();
       this.lidReconcileInFlight = null;
       this.stopDigestSweep();
+      this.stopHandoverSweep();
       const error = lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const statusCode = error?.output?.statusCode;
       const shouldReconnect =
@@ -771,8 +792,14 @@ export class BaileysConnection {
   }
 
   private async handleMessagesUpsert(data: BaileysEventMap["messages.upsert"]) {
+    const receivedAt = Date.now();
     const routing = resolveRoutingConfig(this.options.routing);
-    this.observeManualReplies(data.messages, routing.humanIdleMs);
+    this.observeHandoverInbound(data.messages);
+    this.observeManualReplies(
+      data.messages,
+      routing.humanIdleMs,
+      data.type === "notify" && this.handoverTimer !== null,
+    );
     // A notification webhook can finish after the hold expires. Do not turn
     // an inbound message received during the hold into a delayed reply.
     const heldAtReceipt = new Map<WAMessage, string>();
@@ -853,7 +880,7 @@ export class BaileysConnection {
     const webhookResult = await this.sendToWebhook(payload);
 
     // Auto-reply logic
-    await this.handleAutoReply(data, webhookResult === "failed", heldAtReceipt);
+    await this.handleAutoReply(data, webhookResult === "failed", heldAtReceipt, receivedAt);
   }
 
   /**
@@ -869,6 +896,7 @@ export class BaileysConnection {
     data: BaileysEventMap["messages.upsert"],
     webhookFailed: boolean,
     heldAtReceipt: ReadonlyMap<WAMessage, string>,
+    receivedAt: number,
   ) {
     const autoReply = resolveAutoReplyConfig(this.options.autoReply);
     const ai = resolveAiConfig(this.options.ai);
@@ -938,7 +966,7 @@ export class BaileysConnection {
     await this.recordGroupDigest(data.messages);
     await this.recordMemory(messages);
 
-    const replyable = this.routeAutomaticReplies(messages, heldAtReceipt);
+    const replyable = this.routeAutomaticReplies(messages, heldAtReceipt, receivedAt);
     if (!autoReply.enabled || replyable.length === 0) return;
 
     const policy = resolveAutoReplyPolicy(autoReply);
@@ -985,7 +1013,7 @@ export class BaileysConnection {
 
         await this.humanizeReadStep(m);
 
-        if (!(await this.sendAutomaticReply(remoteJid, autoReply.message, m))) {
+        if (!(await this.sendAutomaticReply(remoteJid, autoReply.message, m, receivedAt))) {
           autoReplyBurstCache.del(burstKey);
           autoReplyCooldownCache.del(cooldownKey);
           continue;
@@ -1006,12 +1034,14 @@ export class BaileysConnection {
   private routeAutomaticReplies(
     messages: WAMessage[],
     heldAtReceipt: ReadonlyMap<WAMessage, string>,
+    receivedAt: number,
   ): WAMessage[] {
     const rooms = new Map<string, WAMessage[]>();
     for (const message of messages) {
       const jid = message.key.remoteJid;
       if (!jid) continue;
-      const hold = heldAtReceipt.get(message) ?? this.humanHoldReason(message);
+      const hold =
+        heldAtReceipt.get(message) ?? this.humanHoldReason(message, undefined, receivedAt);
       if (hold) {
         recordDecision({
           sessionId: this.sessionId,
@@ -1037,8 +1067,22 @@ export class BaileysConnection {
     return staticCandidates;
   }
 
-  private humanHoldReason(message: WAMessage, recoverIdleMs?: number): string | undefined {
+  private humanHoldReason(
+    message: WAMessage,
+    recoverIdleMs?: number,
+    receivedAt = Date.now(),
+  ): string | undefined {
     const jids = this.messageRoomJids(message);
+    const { active, resolvedAt } = this.handoverFor(jids);
+    const sentAt = toNumber(message.messageTimestamp ?? 0) * 1_000;
+    // WhatsApp reports whole seconds. Do not guess whether a message stamped
+    // in the resolution second was sent before or after the handover closed.
+    if (
+      active ||
+      (resolvedAt > 0 && (resolvedAt >= receivedAt || (sentAt > 0 && sentAt <= resolvedAt)))
+    ) {
+      return "human_handover";
+    }
     if (jids.some((jid) => this.takeoverUntil(jid))) return "manual_takeover";
     if (jids.some((jid) => this.humanOwnedUntil(jid))) return "human_active";
     // Recover a recent phone/Web reply from history after restarting.
@@ -1046,7 +1090,7 @@ export class BaileysConnection {
       const rooms = new Set(jids.flatMap((jid) => this.takeoverRoomJids(jid)));
       const lastHumanAt = Math.max(
         0,
-        ...[...rooms].map((jid) => this.lastHumanActivityAt(jid, recoverIdleMs)),
+        ...[...rooms].map((jid) => this.lastHumanActivityAt(jid, recoverIdleMs, resolvedAt)),
       );
       if (lastHumanAt) {
         this.pauseAutomation(jids, lastHumanAt + recoverIdleMs, "human_active");
@@ -1218,12 +1262,15 @@ export class BaileysConnection {
     }
 
     try {
+      const startedAt = Date.now();
+      this.assertAutomationAllowed(currentChat);
       const jid = await this.resolveAiToolRecipient(target, currentChat);
       const sent = await this.sendAutomaticMessage(
         jid,
         { text: input.text },
         {
           conversationId: currentChat,
+          startedAt,
         },
       );
       return {
@@ -1295,7 +1342,10 @@ export class BaileysConnection {
     input: AiReplyInput,
     isCurrent: () => boolean,
   ): Promise<RouterGeneration> {
-    const canContinue = () => isCurrent() && !this.humanOwnedUntil(input.conversationId);
+    const canContinue = () =>
+      isCurrent() &&
+      !this.handoverFor([input.conversationId]).active &&
+      !this.humanOwnedUntil(input.conversationId);
     if (!canContinue()) return { ok: true, text: null };
     const ai = resolveAiConfig(this.options.ai);
     const startedAt = Date.now();
@@ -1439,6 +1489,7 @@ export class BaileysConnection {
             minMessages: memory?.digestMinMessages,
             maxPerDay: memory?.digestMaxPerDay,
             model: ai.memory.model || undefined,
+            canGenerate: (jid) => !this.handoverFor([jid]).active,
           },
           Date.now(),
         ).catch(() => undefined);
@@ -1446,6 +1497,28 @@ export class BaileysConnection {
       5 * 60 * 1000,
     );
     this.digestTimer.unref?.();
+  }
+
+  private sweepHandovers(): void {
+    const hours = resolveRoutingConfig(this.options.routing).handoverAutoResumeHours;
+    if (!this.isConnected || !hours) return;
+    try {
+      for (const entry of readChatRoomWork(this.sessionId).handovers) {
+        if (entry.status !== "handling") continue;
+        const active = this.handoverFor([entry.jid]).active;
+        if (!active) continue;
+        const { autoResumeAt } = handoverDeadlines(active, hours);
+        if (autoResumeAt && autoResumeAt <= Date.now())
+          this.resolveHandover(entry.jid, active.requestedAt);
+      }
+    } catch (error) {
+      logger.warn("[%s] Handover sweep skipped: %s", this.sessionId, errorToString(error));
+    }
+  }
+
+  private stopHandoverSweep(): void {
+    if (this.handoverTimer) clearInterval(this.handoverTimer);
+    this.handoverTimer = null;
   }
 
   private stopDigestSweep(): void {
@@ -1596,19 +1669,55 @@ export class BaileysConnection {
     return Math.min(Date.now(), toNumber(message.messageTimestamp ?? 0) * 1_000);
   }
 
+  private observeHandoverInbound(messages: WAMessage[]): void {
+    for (const message of messages) {
+      const { fromMe, remoteJid } = message.key;
+      if (
+        fromMe ||
+        !remoteJid ||
+        shouldIgnoreJid(remoteJid) ||
+        isSystemMessage(message) ||
+        !isRealMessage(message)
+      )
+        continue;
+      // Captions, replies containing other content, and unknown types still count.
+      const content = message.message;
+      const text = content?.conversation ?? content?.extendedTextMessage?.text;
+      if (
+        text &&
+        Object.keys(content ?? {}).every(
+          (key) =>
+            key === "conversation" || key === "extendedTextMessage" || key === "messageContextInfo",
+        ) &&
+        isHandoverClosingText(text)
+      )
+        continue;
+      const at = Math.min(
+        Date.now(),
+        toNumber(message.messageTimestamp ?? 0) * 1_000 || Date.now(),
+      );
+      this.noteHandoverActivity(this.messageRoomJids(message), at, "inbound", 999);
+    }
+  }
+
   /** Phone/Web sends arrive as fromMe upserts; pause immediately, not on the next inbound. */
-  private observeManualReplies(messages: WAMessage[], humanIdleMs: number): void {
+  private observeManualReplies(messages: WAMessage[], humanIdleMs: number, live: boolean): void {
     const now = Date.now();
     for (const message of messages) {
       const sentAt = this.manualReplyAt(message);
       if (sentAt && sentAt + humanIdleMs > now) {
-        this.pauseAutomation(this.messageRoomJids(message), sentAt + humanIdleMs, "human_active");
+        const rooms = this.messageRoomJids(message);
+        if (sentAt <= this.handoverFor(rooms).resolvedAt) continue;
+        this.pauseAutomation(rooms, sentAt + humanIdleMs, "human_active");
+        // Offline/history upserts can include older API sends after a restart.
+        // Only live operator replies can make a handover eligible to auto-resolve.
+        if (live) this.noteHandoverActivity(rooms, sentAt, "human_reply");
       }
     }
   }
 
-  private lastHumanActivityAt(jid: string, humanIdleMs: number): number {
-    const cutoff = Date.now() - humanIdleMs;
+  private lastHumanActivityAt(jid: string, humanIdleMs: number, resolvedAt: number): number {
+    const cutoff = Math.max(Date.now() - humanIdleMs, resolvedAt);
     for (const message of this.store.loadMessages(jid, 20)) {
       const sentAt = this.manualReplyAt(message);
       if (sentAt > cutoff) return sentAt;
@@ -1638,10 +1747,13 @@ export class BaileysConnection {
    * the API, so `lastHumanActivityAt()` deliberately ignores them and the pause
    * has to be set here instead.
    */
-  pauseForHumanActivity(conversationId: string): number {
+  pauseForHumanActivity(conversationId: string, replyStartedAt = Date.now()): number {
     const routing = resolveRoutingConfig(this.options.routing);
     const until = Date.now() + routing.humanIdleMs;
+    if (replyStartedAt < this.handoverFor([conversationId]).resolvedAt)
+      return this.humanOwnedUntil(conversationId);
     this.pauseAutomation([conversationId], until, "human_active");
+    this.noteHandoverActivity([conversationId], replyStartedAt, "human_reply");
     return this.humanOwnedUntil(conversationId);
   }
 
@@ -1652,10 +1764,52 @@ export class BaileysConnection {
     return [...new Set(alias ? [jid, normalized, alias] : [jid, normalized])];
   }
 
+  private handoverFor(rooms: string[]) {
+    return chatHandoverStatus(
+      this.sessionId,
+      rooms.flatMap((jid) => this.takeoverRoomJids(jid)),
+    );
+  }
+
+  private noteHandoverActivity(
+    rooms: string[],
+    at: number,
+    kind: Parameters<typeof noteChatHandoverActivity>[3],
+    precisionMs = 0,
+  ): void {
+    try {
+      noteChatHandoverActivity(
+        this.sessionId,
+        rooms.flatMap((jid) => this.takeoverRoomJids(jid)),
+        at,
+        kind,
+        precisionMs,
+      );
+    } catch (error) {
+      // The operator already acted. Keep the handover open if the update fails.
+      logger.warn("[%s] Could not update handover: %s", this.sessionId, errorToString(error));
+    }
+  }
+
+  claimHandover(jid: string, requestedAt: number): boolean {
+    if (this.handoverFor([jid]).active?.requestedAt !== requestedAt) return false;
+    noteChatHandoverActivity(this.sessionId, this.takeoverRoomJids(jid), Date.now(), "claim");
+    return true;
+  }
+
+  resolveHandover(jid: string, requestedAt: number): boolean {
+    const aliases = this.takeoverRoomJids(jid);
+    if (!resolveChatHandover(this.sessionId, aliases, requestedAt)) return false;
+    for (const alias of aliases) this.aiRouter.dropPending(alias);
+    this.clearManualTakeover(jid);
+    return true;
+  }
+
   /** Claim a conversation for a human until `until`, and silence automation. */
   setManualTakeover(conversationId: string, until: number, by: string): number {
     const entry = setTakeover(this.sessionId, conversationId, until, by);
     this.pauseAutomation([conversationId], entry.until, "manual_takeover");
+    this.noteHandoverActivity([conversationId], entry.at, "claim");
     return entry.until;
   }
 
@@ -1687,15 +1841,21 @@ export class BaileysConnection {
     );
   }
 
-  /**
-   * Keep a conversation human-owned for `pauseMs`. Used by the AI handoff
-   * endpoint; the deadline is clamped to at least one minute.
-   */
-  pauseAi(conversationId: string, pauseMs?: number, reason = "handoff"): { pausedUntil: number } {
-    const duration = pauseMs ?? resolveRoutingConfig(this.options.routing).handoffPauseMs;
-    const until = Date.now() + Math.max(60_000, duration);
-    this.pauseAutomation([conversationId], until, reason);
-    return { pausedUntil: this.humanOwnedUntil(conversationId) };
+  /** Persist the hold before acknowledging handoff. The timer is a reminder only. */
+  requestHandover(conversationId: string, remindMs?: number) {
+    const jid = this.store.canonicalRoomJid(conversationId);
+    if (!isChatRoomJid(jid)) throw new Error("Invalid chat room");
+    const duration = remindMs ?? resolveRoutingConfig(this.options.routing).handoffPauseMs;
+    const now = Date.now();
+    const handover = requestChatHandover(
+      this.sessionId,
+      jid,
+      this.takeoverRoomJids(conversationId),
+      now,
+      now + Math.max(60_000, duration),
+    );
+    this.pauseAutomation([conversationId], 0, "human_handover");
+    return handover;
   }
 
   /** Remember an API-sent message id so it is not mistaken for human activity. */
@@ -1775,22 +1935,37 @@ export class BaileysConnection {
   }
 
   assertAutomationAllowed(...jids: string[]): void {
+    if (this.handoverFor(jids).active) throw new HumanTakeoverError(null);
     const until = Math.max(...jids.map((jid) => this.humanOwnedUntil(jid)));
     if (until > Date.now()) throw new HumanTakeoverError(until);
+  }
+
+  assertAgentTurnAllowed(jid: string, sourceTimestamp?: number): void {
+    this.assertAutomationAllowed(jid);
+    const { resolvedAt } = this.handoverFor([jid]);
+    if (resolvedAt > 0 && (sourceTimestamp === undefined || sourceTimestamp <= resolvedAt)) {
+      throw new HumanTakeoverError(null, "Reply does not belong to a fresh turn after handover");
+    }
   }
 
   async sendAutomaticMessage(
     receiver: string,
     message: AnyMessageContent,
-    options?: { quoted?: WAMessage; conversationId?: string },
+    options?: { quoted?: WAMessage; conversationId?: string; startedAt?: number },
   ) {
     return this.sendMessage(receiver, message, {
       quoted: options?.quoted,
       automaticFor: options?.conversationId ?? receiver,
+      automaticStartedAt: options?.startedAt ?? Date.now(),
     });
   }
 
-  private async sendAutomaticReply(receiver: string, text: string, quoted: WAMessage) {
+  private async sendAutomaticReply(
+    receiver: string,
+    text: string,
+    quoted: WAMessage,
+    startedAt?: number,
+  ) {
     try {
       await this.sendAutomaticMessage(
         receiver,
@@ -1798,6 +1973,7 @@ export class BaileysConnection {
         {
           quoted,
           conversationId: quoted.key.remoteJidAlt ?? undefined,
+          startedAt,
         },
       );
       return true;
@@ -1810,10 +1986,20 @@ export class BaileysConnection {
   async sendMessage(
     receiver: string,
     message: AnyMessageContent,
-    options?: { quoted?: WAMessage; simulateTyping?: boolean; automaticFor?: string },
+    options?: {
+      quoted?: WAMessage;
+      simulateTyping?: boolean;
+      automaticFor?: string;
+      automaticStartedAt?: number;
+    },
   ) {
     const checkTakeover = () => {
-      if (options?.automaticFor) this.assertAutomationAllowed(options.automaticFor, receiver);
+      if (!options?.automaticFor) return;
+      this.assertAutomationAllowed(options.automaticFor, receiver);
+      if (options.automaticStartedAt === undefined) return;
+      const { resolvedAt } = this.handoverFor([options.automaticFor, receiver]);
+      if (resolvedAt && resolvedAt >= options.automaticStartedAt)
+        throw new HumanTakeoverError(null);
     };
     checkTakeover();
     const shouldSimulateTyping =
@@ -2217,6 +2403,7 @@ export class BaileysConnection {
     this._isConnected = false;
     this.reconnectCount = 0;
     this.stopDigestSweep();
+    this.stopHandoverSweep();
     await socket?.destroy();
     if (this.authResult?.clearState) {
       await this.authResult.clearState();

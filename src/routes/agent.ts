@@ -14,6 +14,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { AnyMessageContent, WAMessage } from "@whiskeysockets/baileys";
 import { Hono } from "hono";
+import { z } from "zod";
 import { HumanTakeoverError } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
@@ -24,6 +25,9 @@ import { sendMessageSchema } from "@/schemas/chat";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
 const agentRoutes = new Hono();
+const agentReplySchema = sendMessageSchema.extend({
+  sourceTimestamp: z.number().int().positive().optional(),
+});
 
 function tokenMatches(provided: string, expected: string): boolean {
   const a = Buffer.from(provided);
@@ -53,21 +57,23 @@ agentRoutes.use("*", async (c, next) => {
  */
 agentRoutes.post("/:sessionId/reply", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const parsed = sendMessageSchema.safeParse(await c.req.json().catch(() => ({})));
+  const parsed = agentReplySchema.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) return error(c, parsed.error.issues[0].message, 400);
 
-  const { receiver, message, isGroup, quoted } = parsed.data;
+  const { receiver, message, isGroup, quoted, sourceTimestamp } = parsed.data;
 
   try {
     const session = connectionManager.getSession(sessionId);
     const isLid = !isGroup && /^\d+(?::\d+)?@lid$/.test(receiver);
     const jid = isGroup ? formatGroup(receiver) : isLid ? receiver : formatPhone(receiver);
-    session.assertAutomationAllowed(jid);
+    const startedAt = Math.min(Date.now(), sourceTimestamp ?? Date.now());
+    session.assertAgentTurnAllowed(jid, sourceTimestamp === undefined ? undefined : startedAt);
     if (!isGroup && !isLid && !(await session.isOnWhatsApp(jid))) {
       return error(c, "The receiver number is not registered on WhatsApp", 400);
     }
     const result = await session.sendAutomaticMessage(jid, message as AnyMessageContent, {
       quoted: quoted as WAMessage,
+      startedAt,
     });
     return success(
       c,
@@ -76,11 +82,7 @@ agentRoutes.post("/:sessionId/reply", sessionValidator, async (c) => {
     );
   } catch (err) {
     if (err instanceof HumanTakeoverError) {
-      logger.debug(
-        "[AgentReply] refused for %s: conversation is human-owned until %s",
-        sessionId,
-        new Date(err.until).toISOString(),
-      );
+      logger.debug("[AgentReply] refused for %s: %s", sessionId, err.message);
       return c.json(
         {
           success: false,

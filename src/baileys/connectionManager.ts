@@ -10,6 +10,7 @@ import config from "@/config";
 import logger from "@/lib/logger";
 import { assertValidSessionId } from "@/lib/sessionId";
 import { revokeApiKeysForSession } from "@/services/apiKeys";
+import { deleteChatRoomWork } from "@/services/chatRoomWork";
 import { errorToString } from "@/utils/validation";
 
 /**
@@ -308,6 +309,7 @@ class ConnectionManager {
       this.connections.delete(sessionId);
     }
     await deleteAuthState(sessionId);
+    deleteChatRoomWork(sessionId);
 
     // Credentials scoped to this session must not outlive it: otherwise a
     // recreated session with the same id would silently reuse an old key.
