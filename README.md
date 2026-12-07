@@ -596,10 +596,11 @@ POST /chats/:sessionId/handoff
 ```
 
 The chat moves to the top of **Chat Rooms** as **Needs Human**. The hold survives
-restart and blocks AI replies and static fallback until a staff member selects
-**Resolve & Resume AI**. Taking over or successfully replying changes the status
-to **Human Handling**, not back to AI. A newer customer message shows **Waiting
-for Staff**. Opening the chat does not count as handling it.
+restart and blocks AI replies and static fallback until staff select
+**Resolve & Resume AI** or the handover qualifies for auto-resume. Taking over
+or successfully replying changes the status to **Human Handling**, not back to AI.
+A customer follow-up after a staff reply shows **Waiting for Staff**. Opening the
+chat does not count as handling it.
 
 **Handover Auto-Resume** is optional per session: **Off** (default), **3 Hours**,
 **6 Hours**, **12 Hours**, or **24 Hours**. A handover without a staff reply never
@@ -607,6 +608,8 @@ resumes automatically. Taking over alone does not count as replying. A successfu
 dashboard reply or a live staff reply detected from the phone/Web after WhatsApp
 sync counts; API sends do not. With auto-resume enabled:
 
+- If staff have not replied, **Overdue** appears after half the selected duration
+  from the handover request, but the hold does not auto-resume.
 - If the last activity was a staff reply, the selected duration starts at that reply.
 - If a customer sends a follow-up, **Waiting for Staff** becomes **Overdue** after
   half the selected duration. From then, wait the full duration before resuming.
@@ -614,10 +617,14 @@ sync counts; API sends do not. With auto-resume enabled:
 - An exact text-only `terima kasih` or `makasih` does not affect the deadline.
   Messages containing questions, captions, or extra text still count.
 
+For example, with **3 Hours** selected and an unanswered follow-up at 10:00,
+the chat becomes **Overdue** at 11:30 and is eligible to auto-resume at 14:30.
+
 With auto-resume **Off**, the legacy `ROUTING_HANDOFF_PAUSE_MS` / `handoffPauseMs`
 setting or request `pauseMinutes` (1–1440) controls only the **Overdue** reminder
 (default 30 minutes). Neither starts automatic resolution. The handoff response
-returns `pausedUntil: null` and separate `requestedAt` and `remindAt` timestamps.
+returns `pausedUntil: null`, the request time (`requestedAt`), and the current
+reminder and auto-resume times (`remindAt` and `autoResumeAt`, null when not scheduled).
 Repeated requests for an open handover do not reset its reminder.
 
 The gateway only auto-resolves after WhatsApp delivers pending notifications.
