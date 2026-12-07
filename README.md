@@ -354,7 +354,7 @@ longer selectable; opening the AI page rewrites it as `enabled: false` with mode
 
 Humans win in every mode: a reply typed from the phone, WhatsApp Web or the
 dashboard pauses the AI for `ROUTING_HUMAN_IDLE_MS`, and
-`POST /chats/:id/handoff` pauses it longer — including in `always` mode.
+`POST /chats/:id/handoff` opens a persistent human hold — including in `always` mode.
 
 Precedence: **AI path → static policy → nothing**. A failed AI call falls back to
 the static reply only when the policy allows it for that hour and that chat.
@@ -488,7 +488,7 @@ PATCH /dashboard/api/sessions/:sessionId/ai-config
 ```jsonc
 {
   "routing": { "aiWindowStart": "16:00", "aiWindowEnd": "08:00", "timezone": "Asia/Jakarta",
-               "humanIdleMs": 900000, "handoffPauseMs": 1800000 },
+               "humanIdleMs": 900000, "handoverAutoResumeHours": 0 },
   "ai": {
     "enabled": true,
     "driver": "openai",
@@ -582,8 +582,7 @@ stop tool loops.
 >   first message and by `ROUTING_MAX_BATCH_MESSAGES`. One idle window → one
 >   prompt → one reply.
 > - After human activity the conversation stays human-owned for
->   `ROUTING_HUMAN_IDLE_MS`; the backlog that arrived meanwhile is answered in a
->   single prompt when the pause expires.
+>   `ROUTING_HUMAN_IDLE_MS`; messages received during the hold are not replayed.
 > - Exactly one timer is armed per conversation; a stale timer can never fire a
 >   reply (epoch guard), so there is no periodic polling.
 
@@ -596,14 +595,41 @@ POST /chats/:sessionId/handoff
 { "conversationId": "628xxx@s.whatsapp.net", "reason": "customer_minta_manusia", "pauseMinutes": 30 }
 ```
 
-While paused the AI is silent, and messages that arrive during the pause are
-**not** queued: a human already handled that conversation, so answering the
-backlog after the pause would talk over them. A human reply — from the phone or
-from the dashboard — extends the pause for `humanIdleMs`. `pauseMinutes` is
-clamped to 1..1440 (default 30).
+The chat moves to the top of **Chat Rooms** as **Needs Human**. The hold survives
+restart and blocks AI replies and static fallback until a staff member selects
+**Resolve & Resume AI**. Taking over or successfully replying changes the status
+to **Human Handling**, not back to AI. A newer customer message shows **Waiting
+for Staff**. Opening the chat does not count as handling it.
 
-A reply that is already being generated when the pause starts is discarded
-instead of delivered.
+**Handover Auto-Resume** is optional per session: **Off** (default), **3 Hours**,
+**6 Hours**, **12 Hours**, or **24 Hours**. A handover without a staff reply never
+resumes automatically. Taking over alone does not count as replying. A successful
+dashboard reply or a live staff reply detected from the phone/Web after WhatsApp
+sync counts; API sends do not. With auto-resume enabled:
+
+- If the last activity was a staff reply, the selected duration starts at that reply.
+- If a customer sends a follow-up, **Waiting for Staff** becomes **Overdue** after
+  half the selected duration. From then, wait the full duration before resuming.
+  Additional customer messages do not restart that timer. A staff reply resets it.
+- An exact text-only `terima kasih` or `makasih` does not affect the deadline.
+  Messages containing questions, captions, or extra text still count.
+
+With auto-resume **Off**, the legacy `ROUTING_HANDOFF_PAUSE_MS` / `handoffPauseMs`
+setting or request `pauseMinutes` (1–1440) controls only the **Overdue** reminder
+(default 30 minutes). Neither starts automatic resolution. The handoff response
+returns `pausedUntil: null` and separate `requestedAt` and `remindAt` timestamps.
+Repeated requests for an open handover do not reset its reminder.
+
+The gateway only auto-resolves after WhatsApp delivers pending notifications.
+Resolving sends nothing and does not replay the backlog, even if a customer
+follow-up is still unanswered. AI resumes normal routing on the next fresh
+inbound message. Keep the `data/` volume to retain handover state across restarts.
+
+#### Pinning Chat Rooms
+
+Use **Pin Chat** or **Unpin Chat** from the chat menu. Pins belong to your
+individual dashboard account and do not change WhatsApp pins. Chats waiting
+for staff appear first, then pinned chats, then the rest by latest activity.
 
 #### Manual takeover
 
@@ -630,7 +656,11 @@ POST /agent/:sessionId/reply      Authorization: Bearer <AI_SERVICE_TOKEN>
 ```
 
 It answers `409` with `{ humanOwned: true, humanOwnedUntil }` while a human owns
-the conversation, and is disabled (`404`) when `AI_SERVICE_TOKEN` is empty. This
+the conversation (`humanOwnedUntil: null` for an open handover). After a handover
+resolves, include `sourceTimestamp` in the reply body: copy the inbound agent
+payload's `timestamp` (epoch milliseconds), not the current time. Replies with
+missing or older timestamps are refused for recently resolved rooms. The
+endpoint is disabled (`404`) when `AI_SERVICE_TOKEN` is empty. This
 is deliberately separate from `/chats/:sessionId/send`: blocking the generic send
 route during a takeover would also block legitimate transactional traffic, which
 cannot be told apart from an agent reply.
@@ -650,8 +680,8 @@ cannot be told apart from an agent reply.
 > not identify the sender of a particular entry. If the agent still uses the
 > generic route, its messages are indistinguishable from business traffic in the
 > log. Per-message attribution would need the caller to identify itself, which
-> this API does not ask for. The dispatch payload advertises `reply.endpoint`, so
-> an agent that reads it moves over without a config change.
+> this API does not ask for. The dispatch payload advertises `reply.endpoint`; use
+> that endpoint and preserve the inbound `timestamp` as `sourceTimestamp`.
 
 #### Prompt-injection & abuse control
 

@@ -326,8 +326,15 @@
                 <input id="ai-human-idle" class="input" type="number" min="1" max="1440" />
               </div>
               <div class="form-group">
-                <label for="ai-handoff-pause">Handoff Pause (Min)</label>
-                <input id="ai-handoff-pause" class="input" type="number" min="1" max="1440" />
+                <label for="ai-handover-resume">Handover Auto-Resume</label>
+                <select id="ai-handover-resume" class="input">
+                  <option value="0">Off</option>
+                  <option value="3">3 Hours</option>
+                  <option value="6">6 Hours</option>
+                  <option value="12">12 Hours</option>
+                  <option value="24">24 Hours</option>
+                </select>
+                <small class="text-muted">Requires a staff reply. Overdue starts after half the selected time. An unanswered follow-up then waits the full time before AI resumes.</small>
               </div>
             </div>
           </div>
@@ -718,7 +725,7 @@
       set("ai-timezone", routing.timezone || "");
       set("ai-batch-idle", Math.round((Number(routing.batchIdleMs) || 0) / 1000));
       set("ai-human-idle", minutes(routing.humanIdleMs));
-      set("ai-handoff-pause", minutes(routing.handoffPauseMs));
+      set("ai-handover-resume", String(routing.handoverAutoResumeHours ?? 0));
       set("ai-base-url", ai.baseUrl || data.defaults?.baseUrl || "");
       set("ai-model", ai.model || "");
       set("ai-temperature", ai.temperature ?? 0.6);
@@ -1024,7 +1031,7 @@
           timezone: value("ai-timezone"),
           batchIdleMs: Math.max(3, Number(value("ai-batch-idle")) || 20) * 1000,
           humanIdleMs: Math.max(1, Number(value("ai-human-idle")) || 15) * 60000,
-          handoffPauseMs: Math.max(1, Number(value("ai-handoff-pause")) || 30) * 60000,
+          handoverAutoResumeHours: Number(value("ai-handover-resume")) || 0,
         },
         ai: {
           enabled: value("ai-enabled") === "true",

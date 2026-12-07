@@ -4,6 +4,20 @@
   let selectedJid = "";
   let selectedMode = "personal";
   let chatCache = [];
+  let roomState = {};
+  let listRequest = 0;
+  const seenHandovers = new Map();
+
+  function handoverLabel(handover) {
+    if (!handover) return "";
+    if (handover.status === "needs_human") return "Needs Human";
+    return handover.waitingSince ? "Waiting for Staff" : "Human Handling";
+  }
+
+  function needsStaff(handover) {
+    const label = handoverLabel(handover);
+    return label === "Needs Human" || label === "Waiting for Staff" || Boolean(handover && !handover.lastHumanReplyAt);
+  }
   let groupInventoryCache = { sessionId: "", at: 0, groups: [] };
   const GROUP_INVENTORY_TTL_MS = 5 * 60 * 1000;
   let refreshTimer = null;
@@ -566,6 +580,8 @@
     const isGroup = isGroupJid(jid) || selectedMode === "groups";
     const canClear = can("manageSessions");
     const canManageGroup = can("manageGroups");
+    const room = roomState[normalizeJid(jid)];
+    const handover = room?.handover;
     const items = [
       {
         action: "reload",
@@ -586,6 +602,16 @@
         label: "Mark Read",
         icon: '<polyline points="20 6 9 17 4 12"/>',
       },
+      {
+        action: room?.pinned ? "unpin" : "pin",
+        label: room?.pinned ? "Unpin Chat" : "Pin Chat",
+        icon: '<path d="m16 3 5 5-4 2-2 5-3 1-4-4 1-3 5-2zM10 14l-6 6"/>',
+      },
+      ...(handover && can("replyIncoming") ? [{
+        action: "resolve-handover",
+        label: "Resolve & Resume AI",
+        icon: '<polyline points="20 6 9 17 4 12"/>',
+      }] : []),
       { separator: true },
       {
         action: "memory",
@@ -646,7 +672,7 @@
         })
         .join(""),
     );
-    menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - (items.length * 42 + 20))}px`;
+    menu.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - (items.length * 42 + 20)))}px`;
     menu.style.left = `${Math.min(rect.left, window.innerWidth - 190)}px`;
     document.body.appendChild(menu);
     chatMenuElement = menu;
@@ -677,6 +703,23 @@
   async function runChatAction(action, jid) {
     const page = window.ChatRoomsPage;
     if (!page || !selectedSessionId) return;
+
+    if (action === "pin" || action === "unpin") {
+      const sessionId = selectedSessionId;
+      const result = await API.post(
+        `/sessions/${encodeURIComponent(sessionId)}/chats/${encodeURIComponent(jid)}/pin`,
+        { pinned: action === "pin" },
+      );
+      if (!result.success) Toast.error(result.message || "Could not update chat pin");
+      else if (sessionId === selectedSessionId) await page.loadChatList(false);
+      return;
+    }
+
+    if (action === "resolve-handover") {
+      const handover = roomState[normalizeJid(jid)]?.handover;
+      if (handover) await page.updateHandover(jid, handover, true);
+      return;
+    }
 
     if (action === "reload") {
       selectedJid = jid;
@@ -1105,6 +1148,8 @@
       sessionSelect.addEventListener("change", async (e) => {
         stopAudio();
         selectedSessionId = e.target.value;
+        roomState = {};
+        seenHandovers.clear();
         window.App?.setSelectedSessionId?.(selectedSessionId);
         selectedJid = "";
         const currentSession = latestSessions.find(
@@ -1423,6 +1468,10 @@
 
     async loadChatList(showToastOnError = true, forceGroupInventory = false) {
       if (!selectedSessionId) return;
+      const sessionId = selectedSessionId;
+      const mode = selectedMode;
+      const request = ++listRequest;
+      const isCurrent = () => sessionId === selectedSessionId && mode === selectedMode && request === listRequest;
       // Refresh takeover state with the list so row markers and the header
       // button agree without a second round trip per row.
       void this.refreshTakeoverState(selectedJid || "");
@@ -1431,8 +1480,9 @@
       const isGroupMode = selectedMode === "groups";
 
       const result = await API.get(
-        `/sessions/${encodeURIComponent(selectedSessionId)}/chats?isGroup=${isGroupMode}`,
+        `/sessions/${encodeURIComponent(sessionId)}/chats?isGroup=${isGroupMode}`,
       );
+      if (!isCurrent()) return;
       if (!result.success) {
         if (showToastOnError) Toast.error(result.message || "Failed to load chats");
         return;
@@ -1450,6 +1500,7 @@
         // have no message history/room yet. Fetched once per session/tab, not
         // on every poll.
         const inventory = await this.loadGroupInventory(forceGroupInventory);
+        if (!isCurrent()) return;
         const merged = new Map(localChats.map((chat) => [normalizeJid(chat.id), chat]));
         for (const group of inventory) {
           const id = String(group.id || group.jid || "");
@@ -1469,8 +1520,20 @@
         chats = [...merged.values()];
       }
 
+      roomState = result.roomState || {};
+      const loadedJids = new Set(chats.map((chat) => normalizeJid(chat.id)));
+      for (const [jid, state] of Object.entries(roomState)) {
+        if (state.handover && !loadedJids.has(jid)) chats.push({ id: jid, conversationTimestamp: 0 });
+      }
       const timestamp = (chat) => Number(chat.conversationTimestamp || 0);
+      const rank = (chat) => {
+        const room = roomState[normalizeJid(chat.id)];
+        if (needsStaff(room?.handover)) return 0;
+        return room?.pinned ? 1 : 2;
+      };
       chatCache = chats.sort((a, b) => {
+        const priority = rank(a) - rank(b);
+        if (priority) return priority;
         const at = timestamp(a);
         const bt = timestamp(b);
         if (at === 0 && bt === 0) {
@@ -1521,6 +1584,17 @@
         filtered
           .map((chat) => {
             const jid = chat.id;
+            const room = normalizeJid(jid);
+            const state = roomState[room];
+            const handover = state?.handover;
+            const label = handoverLabel(handover);
+            const attention = needsStaff(handover);
+            const overdue = Boolean(handover?.overdueAt && handover.overdueAt <= Date.now());
+            const isNew = attention && seenHandovers.get(room) !== handover.requestedAt;
+            if (isNew) {
+              if (seenHandovers.size >= 1000) seenHandovers.delete(seenHandovers.keys().next().value);
+              seenHandovers.set(room, handover.requestedAt);
+            }
             const rawName = normalizeContactName(chat);
             const name = escapeHtml(rawName);
             const unread = Number(chat.unreadCount || 0);
@@ -1533,7 +1607,7 @@
                 : "Open room to load messages";
             return `
             <div class="chatroom-row">
-              <button class="chatroom-item ${active}" data-jid="${jid}">
+              <button class="chatroom-item ${active}${attention ? " needs-staff" : ""}${isNew ? " new-handover" : ""}" data-jid="${escapeHtml(jid)}">
                 ${Avatar.markup({ sessionId: selectedSessionId, jid, name: rawName })}
                 <div class="chatroom-item-body">
                   <div class="chatroom-item-header">
@@ -1541,6 +1615,11 @@
                     <span class="chatroom-time">${time}</span>
                   </div>
                   <div class="chatroom-item-sub">${escapeHtml(subtitle)}</div>
+                  ${label || state?.pinned ? `<div class="chatroom-flags">
+                    ${label ? `<span class="badge ${attention ? "chatroom-handover-badge" : "badge-info"}">${label}</span>` : ""}
+                    ${overdue ? '<span class="badge chatroom-handover-badge">Overdue</span>' : ""}
+                    ${state?.pinned ? '<span class="badge badge-info">Pinned</span>' : ""}
+                  </div>` : ""}
                 </div>
                 ${unread > 0 ? `<span class="chatroom-unread">${unread}</span>` : ""}
               </button>
@@ -1552,6 +1631,7 @@
 
       Avatar.hydrate(sidebar);
       this.markTakeoverRows();
+      this.paintTakeover(selectedJid);
 
       sidebar.querySelectorAll(".chatroom-kebab").forEach((btn) => {
         btn.addEventListener("click", (event) => {
@@ -1961,8 +2041,11 @@
 
     /** Paint the header button and the list marker from the stored state. */
     async refreshTakeoverState(jid) {
+      const sessionId = selectedSessionId;
       try {
-        takeoverMap = await this.fetchTakeovers();
+        const takeovers = await this.fetchTakeovers();
+        if (sessionId !== selectedSessionId || (jid && jid !== selectedJid)) return;
+        takeoverMap = takeovers;
       } catch {
         return;
       }
@@ -1988,8 +2071,30 @@
       const btn = document.getElementById("chatroom-takeover");
       const chip = document.getElementById("chatroom-takeover-chip");
 
+      const handover = roomState[normalizeJid(jid)]?.handover;
+      if (handover) {
+        const needsClaim = handover.status === "needs_human";
+        if (btn) {
+          btn.textContent = needsClaim ? "Take Over" : "Resolve & Resume AI";
+          btn.classList.toggle("btn-takeover", needsClaim);
+          btn.classList.toggle("btn-outline-takeover", !needsClaim);
+          btn.classList.toggle("is-active", !needsClaim);
+          btn.title = needsClaim ? "Start handling this handover" : "Close the handover and resume AI on the next new message";
+        }
+        if (chip) {
+          const overdue = handover.overdueAt && handover.overdueAt <= Date.now();
+          chip.textContent = `${handoverLabel(handover)}${overdue ? " · Overdue" : ""}`;
+          chip.title = handover.autoResumeAt
+            ? `Auto-resume no earlier than ${new Date(handover.autoResumeAt).toLocaleString()}`
+            : "AI remains paused until staff resolve this handover";
+          chip.classList.remove("is-hidden");
+        }
+        this.syncTakeoverTicker(false);
+        return;
+      }
+
       if (btn) {
-        btn.textContent = active ? "Release" : "Take over";
+        btn.textContent = active ? "Release" : "Take Over";
         // Warning in both states: taking the chat away from the AI is the
         // action that should catch the eye, and while held it stays amber so
         // the state is still obvious next to the countdown.
@@ -2046,6 +2151,11 @@
     },
 
     async toggleTakeover(jid) {
+      const handover = roomState[normalizeJid(jid)]?.handover;
+      if (handover) {
+        await this.updateHandover(jid, handover, handover.status !== "needs_human");
+        return;
+      }
       const btn = document.getElementById("chatroom-takeover");
       const active = Number(takeoverMap[jid] || 0) > Date.now();
       if (btn) btn.disabled = true;
@@ -2065,6 +2175,25 @@
         await this.refreshTakeoverState(jid);
       } catch (error) {
         Toast.error(String(error?.message || "Failed to update takeover"));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    },
+
+    async updateHandover(jid, handover, resolve) {
+      const sessionId = selectedSessionId;
+      const btn = document.getElementById("chatroom-takeover");
+      if (btn) btn.disabled = true;
+      try {
+        const path = `/sessions/${encodeURIComponent(sessionId)}/chats/${encodeURIComponent(jid)}`;
+        const result = await API.post(`${path}/handover/${resolve ? "resolve" : "claim"}`, {
+          requestedAt: handover.requestedAt,
+        });
+        if (!result.success) Toast.error(result.message || "Could not update handover");
+        else Toast.success(resolve ? "AI will follow routing rules on the next new message" : "Handover marked as Human Handling");
+        if (sessionId === selectedSessionId) await this.loadChatList(false);
+      } catch (error) {
+        Toast.error(error?.message || "Could not update handover");
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -2578,6 +2707,8 @@
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
       selectedJid = "";
       selectedSessionId = "";
+      roomState = {};
+      seenHandovers.clear();
       activeSelfJid = "";
     },
   };
