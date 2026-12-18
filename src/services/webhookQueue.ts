@@ -5,39 +5,77 @@ import config from "@/config";
  * during traffic spikes or when the webhook server is slow/down.
  */
 
-class ConcurrencyQueue {
-  private concurrency: number;
+export class WebhookQueue {
   private running = 0;
-  private queue: (() => void)[] = [];
+  private admitted = 0;
+  private readonly byOrigin = new Map<string, number>();
+  private readonly active = new Map<string, number>();
+  private readonly queued = new Map<string, (() => void)[]>();
+  private readonly concurrency: number;
+  private readonly perOrigin: number;
 
-  constructor(concurrency: number) {
-    this.concurrency = concurrency;
+  constructor(concurrency: number, private readonly maximum = 512, private readonly maximumPerOrigin = 64) {
+    this.concurrency = Math.max(1, Number.isFinite(concurrency) ? Math.floor(concurrency) : 1);
+    this.perOrigin = Math.max(1, Math.ceil(this.concurrency / 2));
   }
 
-  async add<T>(task: () => Promise<T>): Promise<T> {
-    if (this.running >= this.concurrency) {
-      await new Promise<void>((resolve) => this.queue.push(resolve));
+  /** Reserve a bounded delivery, including waiting for rate limits and retries. */
+  async deliver<T>(origin: string, task: () => Promise<T>): Promise<T | undefined> {
+    const current = this.byOrigin.get(origin) ?? 0;
+    if (this.admitted >= this.maximum || current >= this.maximumPerOrigin) return;
+    this.admitted++;
+    this.byOrigin.set(origin, current + 1);
+    try {
+      return await task();
+    } finally {
+      this.admitted--;
+      this.decrement(this.byOrigin, origin);
     }
+  }
 
-    this.running++;
+  /** Schedule the actual HTTP request; waiting between attempts uses no slot. */
+  async request<T>(origin: string, task: () => Promise<T>): Promise<T> {
+    await new Promise<void>((ready) => {
+      const turn = this.queued.get(origin) ?? [];
+      turn.push(ready);
+      this.queued.set(origin, turn);
+      this.pump();
+    });
     try {
       return await task();
     } finally {
       this.running--;
-      const next = this.queue.shift();
-      if (next) next();
+      this.decrement(this.active, origin);
+      this.pump();
     }
   }
 
+  private pump() {
+    while (this.running < this.concurrency) {
+      const next = [...this.queued].find(([origin]) => (this.active.get(origin) ?? 0) < this.perOrigin);
+      if (!next) return;
+      const [origin, turn] = next;
+      this.queued.delete(origin);
+      const ready = turn.shift();
+      if (turn.length > 0) this.queued.set(origin, turn);
+      this.running++;
+      this.active.set(origin, (this.active.get(origin) ?? 0) + 1);
+      ready?.();
+    }
+  }
+
+  private decrement(counts: Map<string, number>, origin: string) {
+    const remaining = (counts.get(origin) ?? 1) - 1;
+    if (remaining > 0) counts.set(origin, remaining);
+    else counts.delete(origin);
+  }
+
   get pending() {
-    return this.queue.length;
+    return Math.max(0, this.admitted - this.running);
   }
 }
 
-// Allow up to concurrent webhook delivery fetches globally.
-// This prevents NodeJS from crashing with EMFILE or OOM during massive spikes.
-// Can be customized via WEBHOOK_CONCURRENCY in .env
-export const webhookQueue = new ConcurrencyQueue(config.webhook.concurrency);
+export const webhookQueue = new WebhookQueue(config.webhook.concurrency);
 
 /**
  * Token-bucket rate limiter PER RECEIVER URL.

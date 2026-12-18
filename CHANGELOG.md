@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Keep unified send slots occupied until the transport settles. Report ambiguous timeouts as non-retryable and skip sending if a deadline expires during preflight.
 - Bound AI provider responses to 1 MiB and use a single deadline for each completion and its retries. Return a provider failure instead of waiting beyond the retry budget.
 - Limit dashboard event streams per account and disconnect slow consumers before pending writes build up.
+- Limit in-memory webhook deliveries globally and per receiver origin, and release HTTP slots during retry delays. Excess event deliveries are logged and eligible for dead-letter replay.
 
 ### Security
 

@@ -2651,7 +2651,8 @@ export class BaileysConnection {
       return "skipped";
     }
 
-    return webhookQueue.add(async () => {
+    const origin = new URL(webhookUrl).origin;
+    const delivery = await webhookQueue.deliver(origin, async () => {
       const { maxRetries, retryInterval, backoffFactor, retryableStatuses, retryHttp429 } =
         config.webhook.retryPolicy;
       const maxAttempts = Math.max(1, maxRetries);
@@ -2664,30 +2665,6 @@ export class BaileysConnection {
         const startedAt = Date.now();
         const currentAttempt = attempt + 1;
         try {
-          const rawBody = JSON.stringify(payload);
-          const { headers, error: headerError } = buildWebhookHeaders(
-            primarySecret,
-            rawBody,
-            activeSecrets.secondary,
-          );
-          if (headerError) {
-            const reason = headerError;
-            addWebhookLog({
-              sessionId: this.sessionId,
-              event: payload.event,
-              webhookUrl,
-              status: "network-error",
-              attempt: currentAttempt,
-              latencyMs: Date.now() - startedAt,
-              error: reason,
-            });
-            throw new Error(reason);
-          }
-
-          // Compress large payloads (gzip) — signature stays over the plain body.
-          const { body, contentEncoding } = maybeGzipBody(rawBody);
-          if (contentEncoding) headers["Content-Encoding"] = contentEncoding;
-
           // Per-receiver-URL throttle (token bucket). Waits for a free slot
           // when the endpoint is being hit too fast; fails open after cap.
           const waitedMs = await webhookRateLimiter.waitForSlot(webhookUrl);
@@ -2700,7 +2677,9 @@ export class BaileysConnection {
             );
           }
 
-          const response = await postWebhook(webhookUrl, headers, body, 30_000);
+          const response = await webhookQueue.request(origin, () =>
+            postSignedWebhook(webhookUrl, payload, primarySecret, 30_000, activeSecrets.secondary),
+          );
 
           if (response.status >= 300 && response.status < 400) {
             lastFailureReason = `HTTP ${response.status} redirect not followed`;
@@ -2759,10 +2738,13 @@ export class BaileysConnection {
 
             // Respect Retry-After when present (429 / 503) instead of the
             // fixed backoff — the server tells us exactly when to retry.
-            const retryAfterMs = retryHttp429
+            const retryAfterMs = retryHttp429 && (response.status === 429 || response.status === 503)
               ? parseRetryAfter(response.retryAfter)
               : undefined;
-            if (retryAfterMs !== undefined) {
+            if (retryAfterMs !== undefined && retryAfterMs > 60_000) {
+              lastFailureReason = `HTTP ${response.status}: Retry-After exceeds the delivery retry budget`;
+              nonRetryable = true;
+            } else if (retryAfterMs !== undefined) {
               currentDelay = retryAfterMs;
               logger.warn(
                 "[%s] Respecting Retry-After %dms before next attempt",
@@ -2800,7 +2782,7 @@ export class BaileysConnection {
         attempt++;
         if (attempt < maxAttempts && !nonRetryable) {
           const jitter = Math.floor(Math.random() * 1000);
-          await asyncSleep(currentDelay + jitter);
+          await asyncSleep(Math.min(60_000, currentDelay + jitter));
         }
       }
 
@@ -2835,6 +2817,11 @@ export class BaileysConnection {
       }
       return "failed";
     });
+    if (delivery) return delivery;
+    const reason = "Webhook queue capacity exceeded";
+    addWebhookLog({ sessionId: this.sessionId, event: payload.event, webhookUrl, status: "network-error", attempt: 0, error: reason });
+    addToDeadLetter({ sessionId: this.sessionId, event: payload.event, webhookUrl, webhookSecret, payload, attempts: 0, lastError: reason });
+    return "failed";
   }
 }
 
@@ -2926,6 +2913,15 @@ export function buildWebhookHeaders(
   return { headers };
 }
 
+function postSignedWebhook(url: string, payload: unknown, secret: string, timeoutMs: number, secondarySecret?: string, signingOnly = false) {
+  const rawBody = JSON.stringify(payload);
+  const { headers, error } = buildWebhookHeaders(secret, rawBody, secondarySecret, signingOnly);
+  if (error) throw new OutboundTargetError(error);
+  const { body, contentEncoding } = maybeGzipBody(rawBody);
+  if (contentEncoding) headers["Content-Encoding"] = contentEncoding;
+  return postWebhook(url, headers, body, timeoutMs);
+}
+
 export async function deliverWebhookOnce(
   webhookUrl: string,
   payload: unknown,
@@ -2939,20 +2935,14 @@ export async function deliverWebhookOnce(
     return { ok: false, status: 0, error: invalid };
   }
   try {
-    const rawBody = JSON.stringify(payload);
-    const { headers, error: headerError } = buildWebhookHeaders(secret, rawBody, secondarySecret, signingOnly);
-    if (headerError) {
-      return { ok: false, status: 0, error: headerError };
-    }
-
-    // Compress large payloads (gzip) — signature stays over the plain body.
-    const { body, contentEncoding } = maybeGzipBody(rawBody);
-    if (contentEncoding) headers["Content-Encoding"] = contentEncoding;
-
-    // Per-receiver-URL throttle (token bucket). Fails open after the cap.
-    await webhookRateLimiter.waitForSlot(webhookUrl);
-
-    const response = await postWebhook(webhookUrl, headers, body, timeoutMs);
+    const origin = new URL(webhookUrl).origin;
+    const response = await webhookQueue.deliver(origin, async () => {
+      await webhookRateLimiter.waitForSlot(webhookUrl);
+      return webhookQueue.request(origin, () =>
+        postSignedWebhook(webhookUrl, payload, secret, timeoutMs, secondarySecret, signingOnly),
+      );
+    });
+    if (!response) return { ok: false, status: 0, error: "Webhook queue capacity exceeded" };
     if (response.status >= 300 && response.status < 400) {
       return { ok: false, status: response.status, error: "Redirect not followed" };
     }
