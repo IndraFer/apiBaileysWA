@@ -91,8 +91,17 @@ export async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T
 function resolveTarget(input: UnifiedSendInput): { jid: string; isGroup: boolean } {
   const receiver = input.receiver.trim();
   const wantsGroup = input.isGroup || receiver.endsWith("@g.us");
+  const lid = /^\d+(?::\d+)?@lid$/.test(receiver);
+  const expectedDomain = wantsGroup ? "@g.us" : "@s.whatsapp.net";
+  if (receiver.includes("@") && !receiver.endsWith(expectedDomain) && (wantsGroup || !lid)) {
+    throw new MessageSendError("Invalid receiver JID for this message", {
+      status: 400,
+      code: "INVALID_REQUEST",
+      field: "receiver",
+    });
+  }
 
-  if (!wantsGroup) return { jid: formatPhone(receiver), isGroup: false };
+  if (!wantsGroup) return { jid: lid ? receiver : formatPhone(receiver), isGroup: false };
 
   const jid = formatGroup(receiver);
   if (!config.messaging.allowGroupSend) {
@@ -190,7 +199,7 @@ export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendIn
 
   const session = connectionManager.getSession(sessionId);
 
-  if (!isGroup) {
+  if (!isGroup && !jid.endsWith("@lid")) {
     const exists = await session.isOnWhatsApp(jid);
     if (!exists) {
       throw new MessageSendError("The receiver number is not registered on WhatsApp", {

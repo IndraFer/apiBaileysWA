@@ -246,6 +246,10 @@ class ConnectionManager {
     };
   }
 
+  nextRetryAt(sessionId: string): number | null {
+    return this.connections.get(sessionId)?.nextRetryAt ?? null;
+  }
+
   /**
    * List all active sessions.
    */

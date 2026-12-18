@@ -47,7 +47,9 @@ const chatRoutes = new Hono();
 
 chatRoutes.use("*", authMiddleware);
 
-/** Shared by the authenticated routes and the token-scoped agent reply route. */
+class InvalidChatReceiver extends Error {}
+
+/** Send to a phone number, direct LID, or explicitly selected group. */
 export async function sendMessageHandler(
   sessionId: string,
   payload: {
@@ -57,11 +59,17 @@ export async function sendMessageHandler(
     quoted?: unknown;
   },
 ) {
-  const session = connectionManager.getSession(sessionId);
-  const jid = payload.isGroup ? formatGroup(payload.receiver) : formatPhone(payload.receiver);
+  const receiver = payload.receiver.trim();
+  const lid = /^\d+(?::\d+)?@lid$/.test(receiver);
+  const expectedDomain = payload.isGroup ? "@g.us" : "@s.whatsapp.net";
+  if (receiver.includes("@") && !receiver.endsWith(expectedDomain) && (payload.isGroup || !lid)) {
+    throw new InvalidChatReceiver("Invalid receiver JID for this message");
+  }
 
-  // Optionally verify number exists
-  if (!payload.isGroup) {
+  const session = connectionManager.getSession(sessionId);
+  const jid = payload.isGroup ? formatGroup(receiver) : lid ? receiver : formatPhone(receiver);
+
+  if (!payload.isGroup && !lid) {
     const exists = await session.isOnWhatsApp(jid);
     if (!exists) {
       throw new Error("The receiver number is not registered on WhatsApp");
@@ -98,7 +106,7 @@ chatRoutes.post("/send", sendRateLimit, async (c) => {
       return error(c, err.message, 404);
     }
     const messageText = (err as Error).message;
-    if (messageText.includes("not registered on WhatsApp")) {
+    if (err instanceof InvalidChatReceiver || messageText.includes("not registered on WhatsApp")) {
       return error(c, messageText, 400);
     }
     return error(c, `Failed to send message: ${messageText}`);
@@ -153,6 +161,7 @@ chatRoutes.post("/:sessionId/send", sessionValidator, sendRateLimit, async (c) =
     if (err instanceof BaileysNotConnectedError) {
       return error(c, err.message, 404);
     }
+    if (err instanceof InvalidChatReceiver) return error(c, err.message, 400);
     return error(c, `Failed to send message: ${(err as Error).message}`);
   }
 });

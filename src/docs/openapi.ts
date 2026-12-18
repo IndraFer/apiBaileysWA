@@ -254,6 +254,24 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
           responses: { 200: { description: "Session deleted" } },
         },
       },
+      "/sessions/{sessionId}/status": {
+        get: {
+          tags: ["Sessions"],
+          summary: "Check a session's WhatsApp connection",
+          description:
+            "Uses the same scoped REST API key as sends. Returns only connected and nextRetryAt (Unix milliseconds, or null) in data. Does not return session identity, account details, or a QR code.",
+          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          parameters: [
+            { name: "sessionId", in: "path", required: true, schema: { type: "string" } },
+          ],
+          responses: {
+            200: { description: "Session is connected" },
+            401: { description: "API credential is missing or invalid" },
+            404: { description: "Session does not exist or is out of scope; data is null" },
+            503: { description: "Session is offline or its status is unavailable" },
+          },
+        },
+      },
       "/sessions/{sessionId}/qr": {
         get: {
           tags: ["Sessions"],
@@ -280,7 +298,12 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
                   type: "object",
                   required: ["receiver"],
                   properties: {
-                    receiver: { type: "string", example: "628123456789" },
+                    receiver: {
+                      type: "string",
+                      description:
+                        "International phone number, direct WhatsApp JID (including @lid), or group JID",
+                      example: "628123456789",
+                    },
                     type: {
                       type: "string",
                       enum: ["text", "image", "document", "location"],

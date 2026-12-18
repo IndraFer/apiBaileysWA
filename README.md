@@ -1571,6 +1571,32 @@ Content-Type: application/json
 }
 ```
 
+### Session Health and Reconnect
+
+Use `GET /sessions/:sessionId/status` with the same session-scoped REST API
+key you use for sends. In Uptime Kuma, use an HTTP(S) monitor and set the
+`Authorization: Bearer <API_KEY>` request header. On a shared Docker network,
+use the gateway service name instead of its public hostname. No separate key
+is required; only share the existing key with a trusted monitor.
+
+- `200`: `data: { "connected": true, "nextRetryAt": null }`.
+- `503`: the session is offline. `nextRetryAt` is a Unix timestamp in milliseconds
+  when a retry is scheduled, otherwise `null`.
+- `404` with `data: null`: the session does not exist or is outside the key's
+  scope. No session name, phone number, or QR code is returned.
+
+`GET /status` requires no API key and checks the gateway process, not a specific
+WhatsApp session. Keep the container health check separate from session alerts:
+restarting the container on a WhatsApp outage would reset its retry timers.
+
+After the short retries (`MAX_RETRIES=5`, `RECONNECT_INTERVAL=5000` by default)
+are exhausted, a paired session with a temporary disconnect gets three more
+attempts. The waits are **30 minutes**, then **60 more**, then **90 more**. An
+open connection resets the budget. Logout, session replacement, and other
+terminal failures stop retries. `MAX_RETRIES=0` disables automatic retry;
+`-1` keeps using the short interval without switching to the long phase. The
+schedule is in memory and is not carried across process restarts.
+
 ### Webhook Events
 
 Set `WEBHOOK_URL` in `.env` or per-session. Events are sent as POST:
@@ -1579,9 +1605,27 @@ Set `WEBHOOK_URL` in `.env` or per-session. Events are sent as POST:
 {
   "sessionId": "my-session",
   "event": "messages.upsert",
-  "data": { "messages": [...], "type": "notify" }
+  "data": { "messages": [...], "type": "notify" },
+  "extra": {
+    "contacts": [
+      { "messageId": "MSG_ID", "jid": "123456789012345@lid", "phoneNumber": "628123456789" }
+    ]
+  }
 }
 ```
+
+`messages.upsert` can carry incoming and outgoing messages; check each
+`key.fromMe`. The server's `WEBHOOK_ALLOWED_EVENTS` and the session's event
+checklist both apply. An empty checklist adds no session filter. Retries and
+circuit breakers do not guarantee delivery.
+
+For incoming direct chats, `extra.contacts` associates the message ID with the
+original `key.remoteJid` and a phone number, if available. A LID gets a number
+only from a WhatsApp-provided PN address or the session's Baileys mapping. If
+no mapping is available, `phoneNumber` is `null`. The gateway does not infer
+numbers from LID digits, enrich group participants, or change the message keys.
+Use `jid` unchanged for replies (`/api/v1/messages`, `/messages`, `/chats/:sessionId/send`,
+or `/chats/send`). Use only a non-null `phoneNumber` to match CRM contacts.
 
 Webhook requests are authenticated with the configured secret sent in **two headers**
 so both legacy and standard receivers work (this is deliberate, kept in a single
@@ -1611,7 +1655,10 @@ Controlled by:
 
 Webhook secrets are **never returned** by list endpoints; the dashboard shows
 only `hasWebhookSecret` and the last four characters. Submitting an empty secret
-keeps the stored one (use `clearWebhookSecret: true` to remove it).
+keeps the stored one while the URL is set. Explicitly saving an empty URL (or
+sending `clearWebhookSecret: true`) removes the stored current and previous
+session signing secrets. An empty session URL still falls back to `WEBHOOK_URL`
+when the server configures one.
 
 Secrets are encrypted at rest in session metadata when `CONFIG_ENC_KEY` is set
 (otherwise they carry a `plain:` prefix for backward compatibility).
@@ -1672,16 +1719,19 @@ Outbound delivery is hardened per receiver URL (see `.env.example`):
 Available events:
 
 - `connection.update` — Connection state changes (QR, open, close)
-- `messages.upsert` — New messages received
+- `messages.upsert` — Incoming and outgoing messages
 - `messages.update` — Message status updates (sent, delivered, read)
 - `messages.delete` — Messages deleted
 - `messages.reaction` — Reactions added/removed
+- `messages.media-update`, `message-receipt.update`
 - `chats.upsert`, `chats.update`, `chats.delete`
 - `contacts.upsert`, `contacts.update`
 - `groups.upsert`, `groups.update`
 - `group-participants.update`
-- `presence.update`
+- `presence.update`, `call`
+- `labels.edit`, `labels.association`
 - `blocklist.set`, `blocklist.update`
+- `messaging-history.set` (when full history sync is enabled)
 
 ---
 
@@ -1810,8 +1860,8 @@ baileys-wa-api/
 | `REDIS_PASSWORD`                          | —                                | Redis password                                                           |
 | `BAILEYS_LOG_LEVEL`                       | `warn`                           | Baileys internal log level                                               |
 | `BAILEYS_AUTO_CONNECT`                     | `true`                           | Set `false` to open the socket explicitly after the gateway registers its listeners. Both modes connect on session startup and use the gateway's retry settings. |
-| `MAX_RETRIES`                             | `5`                              | Max reconnection attempts                                                |
-| `RECONNECT_INTERVAL`                      | `5000`                           | Reconnection delay (ms)                                                  |
+| `MAX_RETRIES`                             | `5`                              | Short retry budget; `0` disables retries, `-1` retries indefinitely at the short interval |
+| `RECONNECT_INTERVAL`                      | `5000`                           | Short reconnect delay (ms)                                               |
 | `MAX_SESSIONS`                            | `50`                             | Maximum concurrent WhatsApp sessions                                     |
 | `WEBHOOK_URL`                             | —                                | Default webhook URL                                                      |
 | `WEBHOOK_CONCURRENCY`                     | `20`                             | Max concurrent outbound webhook requests globally                        |

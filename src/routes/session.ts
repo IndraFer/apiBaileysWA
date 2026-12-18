@@ -1,12 +1,48 @@
 import { Hono } from "hono";
+import { listKnownSessions } from "@/baileys/authState";
 import connectionManager from "@/baileys/connectionManager";
 import { error, success } from "@/lib/response";
-import { authAllowsSession, authMiddleware, isAdminApiAuth } from "@/middleware/auth";
+import {
+  type AuthData,
+  authAllowsSession,
+  authMiddleware,
+  enforcedAuthMiddleware,
+  isAdminApiAuth,
+} from "@/middleware/auth";
 import { sessionRateLimit } from "@/middleware/rateLimit";
 import { createSessionSchema, SESSION_ID_REGEX } from "@/schemas/session";
+import { keyAllowsSession } from "@/services/apiKeys";
 import { normalizeAutoReplyConfig } from "@/services/autoReply";
 
-const sessionRoutes = new Hono();
+const sessionRoutes = new Hono<{ Variables: { auth: AuthData | undefined } }>();
+
+// This health endpoint verifies key identity even in development. Register it
+// before the legacy middleware so credentials are checked only once.
+sessionRoutes.get("/:sessionId/status", enforcedAuthMiddleware, async (c) => {
+  const id = c.req.param("sessionId") ?? "";
+  const auth = c.get("auth");
+  const absent = () => c.json({ success: false, message: "Session not found", data: null }, 404);
+  c.header("Cache-Control", "no-store");
+  if (
+    !SESSION_ID_REGEX.test(id) ||
+    !auth?.sessions?.length ||
+    !keyAllowsSession(auth.sessions, id)
+  ) {
+    return absent();
+  }
+
+  const status = connectionManager.getSessionStatus(id);
+  if (!status.exists) {
+    try {
+      if (!(await listKnownSessions()).some((entry) => entry.id === id)) return absent();
+    } catch {
+      return c.json({ success: false, message: "Session status unavailable", data: null }, 503);
+    }
+  }
+
+  const data = { connected: status.connected, nextRetryAt: connectionManager.nextRetryAt(id) };
+  return c.json({ success: status.connected, data }, status.connected ? 200 : 503);
+});
 
 sessionRoutes.use("*", authMiddleware);
 

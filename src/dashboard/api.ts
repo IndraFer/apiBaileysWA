@@ -896,32 +896,43 @@ dashboardApi.put("/sessions/:sessionId/webhook", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
-  const webhookUrl = String(body.webhookUrl || "").trim();
-  // Use undefined (not empty string) when secret is blank so sendToWebhook
-  // falls back to AUTH_GLOBAL_TOKEN.
-  const rawSecret = String(body.webhookSecret ?? "").trim();
-  const clearSecret = body.clearWebhookSecret === true;
-  const events = Array.isArray(body.events)
-    ? body.events.map((e: unknown) => String(e).trim()).filter(Boolean)
-    : [];
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return error(c, "Expected a webhook settings object", 400);
+  }
+  if (body.webhookUrl !== undefined && typeof body.webhookUrl !== "string") {
+    return error(c, "Webhook URL must be a string", 400);
+  }
 
   try {
     const session = connectionManager.getSession(sessionId);
-    // Blank means "keep the stored secret": clients only receive a masked
-    // value, so re-saving the form must not wipe it. Clear explicitly instead.
-    const nextSecret = clearSecret ? undefined : rawSecret || session.getOptions().webhookSecret;
-    const nextMetadata = {
-      ...session.getSessionMetadata(),
-      webhookUrl,
-      webhookSecret: nextSecret,
-      webhookEvents: events,
+    const current = session.getOptions();
+    const savedUrl = typeof body.webhookUrl === "string" ? body.webhookUrl.trim() : undefined;
+    const clearSecret = savedUrl === "" || body.clearWebhookSecret === true;
+    const rawSecret = String(body.webhookSecret ?? "").trim();
+    const webhook = {
+      webhookUrl: savedUrl ?? current.webhookUrl,
+      // A blank password keeps the existing secret unless the URL is removed.
+      webhookSecret: clearSecret ? undefined : rawSecret || current.webhookSecret,
+      webhookSecretPrevious: clearSecret ? undefined : current.webhookSecretPrevious,
+      webhookSecretPreviousExpiresAt: clearSecret
+        ? undefined
+        : current.webhookSecretPreviousExpiresAt,
+      webhookEvents: Array.isArray(body.events)
+        ? body.events.map((event: unknown) => String(event).trim()).filter(Boolean)
+        : current.webhookEvents,
     };
+    await updateSessionMetadata(sessionId, { ...session.getSessionMetadata(), ...webhook });
+    session.updateOptions(webhook);
 
-    session.updateOptions({ webhookUrl, webhookSecret: nextSecret, webhookEvents: events });
-    await updateSessionMetadata(sessionId, nextMetadata);
-
-    return c.json({ success: true, message: "Webhook config updated" });
+    return c.json({
+      success: true,
+      message: "Webhook config updated",
+      data: {
+        hasWebhookSecret: Boolean(webhook.webhookSecret),
+        webhookSecretLast4: webhook.webhookSecret?.slice(-4) ?? "",
+      },
+    });
   } catch (err) {
     return error(c, (err as Error).message, 500);
   }

@@ -6,6 +6,7 @@
     "messages.update",
     "messages.delete",
     "messages.reaction",
+    "messages.media-update",
     "message-receipt.update",
     "chats.upsert",
     "chats.update",
@@ -16,6 +17,9 @@
     "groups.update",
     "group-participants.update",
     "presence.update",
+    "call",
+    "labels.edit",
+    "labels.association",
     "blocklist.set",
     "blocklist.update",
     "messaging-history.set",
@@ -191,7 +195,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
 									</select>
 								</div>
 								<pre class="webhook-ref-code" id="payload-event-json"></pre>
-								<p class="text-xs text-muted mt-1">The extra field is present only when media include mode is enabled.</p>
+								<p class="text-xs text-muted mt-1">Message events can include contact details for incoming direct chats and media when enabled.</p>
 							</div>
 							<div>
 								<h4 class="text-sm">Dashboard Test Payload</h4>
@@ -345,12 +349,13 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
 		  <form id="wh-form-${sid}" data-session-id="${sid}">
             <div class="form-group">
               <label>Webhook URL</label>
-              <input type="url" id="wh-url-${sid}" placeholder="https://your-server.com/webhook" value="${session.webhookUrl || ""}" />
+              <input type="url" id="wh-url-${sid}" placeholder="https://your-server.com/webhook" value="${escapeHtml(session.webhookUrl || "")}" />
+              <small class="text-muted">Save an empty URL to remove this session's URL and signing secrets. A server-wide webhook URL can still apply.</small>
             </div>
 						<div class="form-group">
 							<label>Webhook Secret</label>
 							<div class="input-password-wrapper">
-								<input type="password" id="wh-secret-${sid}" placeholder="${session.hasWebhookSecret ? `Configured (••••${session.webhookSecretLast4 || ""}) — leave blank to keep` : "Optional x-webhook-secret value"}" value="" autocomplete="off" />
+								<input type="password" id="wh-secret-${sid}" placeholder="${session.hasWebhookSecret ? `Configured (••••${escapeHtml(session.webhookSecretLast4 || "")}) — leave blank to keep` : "Optional x-webhook-secret value"}" value="" autocomplete="off" />
 								${window.passwordToggleHtml("wh-secret-" + sid)}
 							</div>
 						</div>
@@ -364,6 +369,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
                   </label>`,
                 ).join("")}
               </div>
+              <small class="text-muted">No selection allows all events permitted by the server.</small>
             </div>
             <div class="flex gap-1">
               <button type="submit" class="btn btn-primary btn-sm">Save Webhook</button>
@@ -389,6 +395,14 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
         events: eventChecks,
       });
       if (result.success) {
+        const session = webhookSessions.find((entry) => (entry.sessionId || entry.id) === sessionId);
+        if (session) {
+          session.webhookUrl = webhookUrl;
+          session.webhookEvents = eventChecks;
+          session.hasWebhookSecret = Boolean(result.data?.hasWebhookSecret);
+          session.webhookSecretLast4 = result.data?.webhookSecretLast4 || "";
+          if (selectedWebhookSessionId === sessionId && form?.isConnected) this.renderWebhookConfig();
+        }
         Toast.success("Webhook updated");
         // The Events monitor only makes sense once a webhook exists.
         await window.App?.refreshAvailability?.();

@@ -7,7 +7,9 @@ import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
 import * as sessionOwners from "@/dashboard/sessionOwners";
+import chatRoutes from "@/routes/chat";
 import messageRoutes from "@/routes/messages";
+import sessionRoutes from "@/routes/session";
 import * as apiKeys from "@/services/apiKeys";
 
 async function dashboardHeaders(role: "admin" | "manager") {
@@ -122,6 +124,58 @@ test("Pair reopens an unpaired session with its saved name; renaming keeps its I
   }
 });
 
+test("clearing a session webhook URL removes both signing secrets while a blank secret alone keeps them", async () => {
+  const id = `webhook-${randomUUID()}`;
+  const url = "https://example.com/webhook";
+  const secrets = {
+    webhookSecret: "current-webhook-fixture",
+    webhookSecretPrevious: "previous-webhook-fixture",
+    webhookSecretPreviousExpiresAt: Date.now() + 60_000,
+  };
+  const session = new BaileysConnection(id, { webhookUrl: url, ...secrets });
+  const getSession = spyOn(connectionManager, "getSession").mockReturnValue(session);
+  const persist = spyOn(authState, "updateSessionMetadata").mockResolvedValue(undefined);
+  const headers = await dashboardHeaders("admin");
+  const path = `/sessions/${id}/webhook`;
+  const save = (body: unknown) =>
+    dashboardApi.request(path, {
+      ...jsonRequest(headers, body),
+      method: "PUT",
+    });
+  try {
+    expect(
+      (await save({ webhookUrl: url, webhookSecret: "", events: ["messages.upsert"] })).status,
+    ).toBe(200);
+    expect(session.getOptions()).toMatchObject(secrets);
+    expect(persist).toHaveBeenLastCalledWith(id, expect.objectContaining(secrets));
+
+    const malformed = await dashboardApi.request(path, { headers, method: "PUT", body: "{" });
+    expect(malformed.status).toBe(400);
+    expect(session.getOptions().webhookUrl).toBe(url);
+    expect(persist).toHaveBeenCalledTimes(1);
+
+    persist.mockRejectedValueOnce(new Error("Test persistence failure"));
+    expect((await save({ webhookUrl: "" })).status).toBe(500);
+    expect(session.getOptions()).toMatchObject({ webhookUrl: url, ...secrets });
+
+    const cleared = await save({ webhookUrl: "  ", webhookSecret: "must-not-be-saved" });
+    expect(cleared.status).toBe(200);
+    expect((await cleared.json()).data).toMatchObject({
+      hasWebhookSecret: false,
+      webhookSecretLast4: "",
+    });
+    expect(session.getOptions().webhookUrl).toBe("");
+    const saved = JSON.parse(JSON.stringify(persist.mock.calls.at(-1)?.[1]));
+    for (const key of Object.keys(secrets)) {
+      expect(saved).not.toHaveProperty(key);
+      expect(session.getOptions()[key as keyof typeof secrets]).toBeUndefined();
+    }
+  } finally {
+    getSession.mockRestore();
+    persist.mockRestore();
+  }
+});
+
 test("unified send ignores from and sends only from the authenticated key's one session", async () => {
   const sessionId = `bound-${randomUUID()}`;
   const token = `fixture-${randomUUID()}`;
@@ -182,5 +236,130 @@ test("unified send ignores from and sends only from the authenticated key's one 
     lookup.mockRestore();
     status.mockRestore();
     conn.mockRestore();
+  }
+});
+
+test("session health accepts the REST key, reports offline, and hides out-of-scope sessions", async () => {
+  const id = "health-fixture";
+  const key = "health-fixture-key";
+  const previousEnv = config.env;
+  config.env = "development";
+  const lookup = spyOn(apiKeys, "findApiKeyByToken").mockImplementation(async (value) =>
+    value === key ? { id: key, label: "fixture", role: "user", sessions: [id] } : null,
+  );
+  const status = spyOn(connectionManager, "getSessionStatus").mockReturnValue({
+    exists: true,
+    connected: true,
+    user: { id: "private" },
+    qrCode: "private",
+  });
+  const saved = spyOn(authState, "listKnownSessions").mockResolvedValue([
+    { id, paired: true, metadata: { sessionName: "Private" } },
+  ]);
+  const nextRetry = spyOn(connectionManager, "nextRetryAt").mockReturnValue(null);
+  const request = (session = id, token = key) =>
+    sessionRoutes.request(`/${session}/status`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  try {
+    expect((await request(id, "")).status).toBe(401);
+    const unauthorized = await request("existing-unrelated");
+    const unknown = await request("unknown-unrelated");
+    expect(unauthorized.status).toBe(404);
+    expect(unknown.status).toBe(404);
+    expect(await unauthorized.json()).toEqual(await unknown.json());
+    expect(status).not.toHaveBeenCalled();
+    expect(saved).not.toHaveBeenCalled();
+
+    const online = await request();
+    expect(online.status).toBe(200);
+    expect(online.headers.get("Cache-Control")).toBe("no-store");
+    expect((await online.json()).data).toEqual({ connected: true, nextRetryAt: null });
+    const retryAt = Date.now() + 30 * 60_000;
+    status.mockReturnValue({ exists: true, connected: false, user: null, qrCode: null });
+    nextRetry.mockReturnValueOnce(retryAt);
+    const retrying = await request();
+    expect(retrying.status).toBe(503);
+    expect((await retrying.json()).data).toEqual({ connected: false, nextRetryAt: retryAt });
+    expect(saved).not.toHaveBeenCalled();
+
+    status.mockReturnValue({ exists: false, connected: false, user: null, qrCode: null });
+    const offline = await request();
+    expect(offline.status).toBe(503);
+    expect((await offline.json()).data).toEqual({ connected: false, nextRetryAt: null });
+    saved.mockResolvedValue([]);
+    const missing = await request();
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).data).toBeNull();
+  } finally {
+    config.env = previousEnv;
+    lookup.mockRestore();
+    status.mockRestore();
+    nextRetry.mockRestore();
+    saved.mockRestore();
+  }
+});
+
+test("single-send REST routes keep LIDs intact and only verify actual phone numbers", async () => {
+  const id = "lid-send-fixture";
+  const lid = "123456789123456@lid";
+  const phone = "628111123456";
+  const previousEnv = config.env;
+  config.env = "development";
+  const lookup = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({
+    id: "lid-fixture",
+    label: "fixture",
+    role: "user",
+    sessions: [id],
+  });
+  const status = spyOn(connectionManager, "getSessionStatus").mockReturnValue({
+    exists: true,
+    connected: true,
+    user: null,
+    qrCode: null,
+  });
+  const has = spyOn(connectionManager, "hasSession").mockImplementation((value) => value === id);
+  const registered = spyOn({ check: async (_jid: string) => true }, "check");
+  const send = spyOn({ send: async (_jid: string) => ({ key: { id: "sent" } }) }, "send");
+  const get = spyOn(connectionManager, "getSession").mockReturnValue({
+    isOnWhatsApp: registered,
+    sendMessage: send,
+  } as unknown as ReturnType<typeof connectionManager.getSession>);
+  const headers = { Authorization: "Bearer fixture", "Content-Type": "application/json" };
+  const routes = [
+    (receiver: string, isGroup = false) =>
+      messageRoutes.request("/", jsonRequest(headers, { receiver, isGroup, messages: "Hello" })),
+    (receiver: string, isGroup = false) =>
+      chatRoutes.request(
+        `/${id}/send`,
+        jsonRequest(headers, { receiver, isGroup, message: { text: "Hello" } }),
+      ),
+    (receiver: string, isGroup = false) =>
+      chatRoutes.request(
+        "/send",
+        jsonRequest(headers, { sessionId: id, receiver, isGroup, message: { text: "Hello" } }),
+      ),
+  ];
+  try {
+    for (const request of routes) {
+      expect((await request(lid)).status).toBe(200);
+      expect(send.mock.calls.at(-1)?.[0]).toBe(lid);
+      expect((await request(phone)).status).toBe(200);
+      expect(send.mock.calls.at(-1)?.[0]).toBe(`${phone}@s.whatsapp.net`);
+      expect((await request("123wrong@lid")).status).toBe(400);
+      expect((await request(lid, true)).status).toBe(400);
+    }
+    expect(registered.mock.calls).toEqual(
+      Array.from({ length: 3 }, () => [`${phone}@s.whatsapp.net`]),
+    );
+    expect(send).toHaveBeenCalledTimes(6);
+  } finally {
+    config.env = previousEnv;
+    lookup.mockRestore();
+    status.mockRestore();
+    has.mockRestore();
+    registered.mockRestore();
+    send.mockRestore();
+    get.mockRestore();
   }
 });

@@ -304,6 +304,7 @@ export class BaileysConnection {
   private store: MemoryStore;
   private reconnectCount = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private _nextRetryAt: number | null = null;
   private closing: Promise<void> | null = null;
   private clearOnlinePresenceTimeout: ReturnType<typeof setTimeout> | null = null;
   /** Goes offline entirely after a quiet period, like closing the app. */
@@ -405,6 +406,10 @@ export class BaileysConnection {
     return this._pairingCode;
   }
 
+  get nextRetryAt(): number | null {
+    return this._nextRetryAt;
+  }
+
   get user() {
     return this.socket?.user ?? null;
   }
@@ -499,6 +504,7 @@ export class BaileysConnection {
       });
     } catch (error) {
       logger.error("[%s] Failed to create socket: %s", this.sessionId, errorToString(error));
+      if (this.reconnectCount > 0) throw error;
       this.options.onConnectionClose?.();
       return {};
     }
@@ -734,34 +740,14 @@ export class BaileysConnection {
       this.stopHandoverSweep();
       const error = lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const statusCode = error?.output?.statusCode;
-      const shouldReconnect =
-        statusCode !== DisconnectReason.loggedOut &&
-        this.reconnectCount < config.baileys.maxRetries;
-
-      if (shouldReconnect) {
-        this.reconnectCount++;
-        recordDisconnect(this.sessionId);
-        logger.info(
-          "[%s] Reconnecting (attempt %d/%d)...",
-          this.sessionId,
-          this.reconnectCount,
-          config.baileys.maxRetries,
-        );
+      recordDisconnect(this.sessionId);
+      const delayMs = this.reconnectDelay(statusCode);
+      if (delayMs !== null) {
         const socket = this.socket;
         this.socket = null;
         // With explicit startup, a transport close leaves the Baileys socket alive.
         await socket?.destroy();
-        if (this.closing) return;
-        this.reconnectTimer = setTimeout(
-          () => {
-            this.reconnectTimer = null;
-            this.connect().catch((err) => {
-              recordReconnectFailure();
-              logger.error("[%s] Reconnection failed: %s", this.sessionId, errorToString(err));
-            });
-          },
-          statusCode === DisconnectReason.restartRequired ? 0 : config.baileys.reconnectInterval,
-        );
+        this.scheduleReconnect(delayMs);
         return;
       }
 
@@ -789,6 +775,65 @@ export class BaileysConnection {
       event: "connection.update",
       data: update,
     });
+  }
+
+  private reconnectDelay(statusCode?: number): number | null {
+    const { maxRetries, reconnectInterval } = config.baileys;
+    if (maxRetries === 0 || this.closing) return null;
+    switch (statusCode) {
+      case DisconnectReason.loggedOut:
+      case DisconnectReason.connectionReplaced:
+      case DisconnectReason.badSession:
+      case DisconnectReason.multideviceMismatch:
+      case DisconnectReason.forbidden:
+        return null;
+    }
+    if (maxRetries === -1 || this.reconnectCount < maxRetries) {
+      return statusCode === DisconnectReason.restartRequired ? 0 : reconnectInterval;
+    }
+
+    const creds = this.authResult?.state.creds;
+    // Do not keep retrying a pending QR for hours. Only established sessions
+    // get the three longer attempts after a temporary disconnect.
+    if (!creds?.registered && !creds?.me) return null;
+    if (
+      statusCode !== undefined &&
+      statusCode !== DisconnectReason.connectionLost &&
+      statusCode !== DisconnectReason.connectionClosed &&
+      statusCode !== DisconnectReason.restartRequired &&
+      statusCode !== DisconnectReason.unavailableService
+    )
+      return null;
+    const longAttempt = this.reconnectCount - maxRetries + 1;
+    return longAttempt <= 3 ? longAttempt * 30 * 60_000 : null;
+  }
+
+  private scheduleReconnect(delayMs: number): void {
+    if (this.closing) return;
+    this.reconnectCount++;
+    this._nextRetryAt = Date.now() + delayMs;
+    logger.info(
+      "[%s] Reconnect attempt %d scheduled in %d ms",
+      this.sessionId,
+      this.reconnectCount,
+      delayMs,
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._nextRetryAt = null;
+      void this.connect()
+        .catch(async (err) => {
+          recordReconnectFailure();
+          logger.error("[%s] Reconnection failed: %s", this.sessionId, errorToString(err));
+          const nextDelay = this.reconnectDelay();
+          if (nextDelay === null) await this.close();
+          else this.scheduleReconnect(nextDelay);
+        })
+        .catch((err) =>
+          logger.error("[%s] Reconnect cleanup failed: %s", this.sessionId, errorToString(err)),
+        );
+    }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private async handleMessagesUpsert(data: BaileysEventMap["messages.upsert"]) {
@@ -864,13 +909,18 @@ export class BaileysConnection {
       })(),
     };
 
+    if (this.options.webhookUrl || config.webhook.url) {
+      const contacts = await this.webhookContacts(data.messages);
+      if (contacts.length) payload.extra = { contacts };
+    }
+
     // Download media if configured
     const includeMedia = this.options.includeMedia ?? config.media.includeBase64;
     if (includeMedia) {
       try {
         const media = await downloadMediaFromMessages(data.messages, { includeBase64: true });
         if (media) {
-          payload.extra = { media };
+          payload.extra = { ...payload.extra, media };
         }
       } catch (error) {
         logger.error("[%s] Media download error: %s", this.sessionId, errorToString(error));
@@ -881,6 +931,48 @@ export class BaileysConnection {
 
     // Auto-reply logic
     await this.handleAutoReply(data, webhookResult === "failed", heldAtReceipt, receivedAt);
+  }
+
+  /** Keep the delivery address intact and only expose numbers backed by a PN JID. */
+  private async webhookContacts(messages: WAMessage[]) {
+    const directLid = /^\d+(?::\d+)?@lid$/;
+    const phoneJid = /^(\d+)(?::\d+)?@s\.whatsapp\.net$/;
+    const unresolved = new Map<string, Array<{ phoneNumber: string | null }>>();
+    const contacts = [];
+    for (const { key } of messages) {
+      const jid = key.remoteJid;
+      if (!jid || !key.id || key.fromMe || !(phoneJid.test(jid) || directLid.test(jid))) continue;
+      const pn = this.store.canonicalRoomJid(jid, key.remoteJidAlt);
+      const contact = { messageId: key.id, jid, phoneNumber: phoneJid.exec(pn)?.[1] ?? null };
+      contacts.push(contact);
+      if (!contact.phoneNumber && directLid.test(jid)) {
+        const lid = jidNormalizedUser(jid);
+        const room = unresolved.get(lid);
+        if (room) room.push(contact);
+        else unresolved.set(lid, [contact]);
+      }
+    }
+
+    if (unresolved.size) {
+      try {
+        const pairs = await this.socket?.signalRepository?.lidMapping.getPNsForLIDs([
+          ...unresolved.keys(),
+        ]);
+        for (const { lid, pn } of pairs ?? []) {
+          const phone = phoneJid.exec(pn)?.[1];
+          if (!phone) continue;
+          for (const contact of unresolved.get(lid) ?? []) contact.phoneNumber = phone;
+        }
+      } catch (err) {
+        // An unavailable key store must not suppress delivery of the message.
+        logger.debug(
+          "[%s] Webhook contact mapping unavailable: %s",
+          this.sessionId,
+          errorToString(err),
+        );
+      }
+    }
+    return contacts;
   }
 
   /**
@@ -2398,6 +2490,7 @@ export class BaileysConnection {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._nextRetryAt = null;
     const socket = this.socket;
     this.socket = null;
     this._isConnected = false;

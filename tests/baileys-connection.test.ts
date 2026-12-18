@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as Baileys from "@whiskeysockets/baileys";
 import * as authState from "@/baileys/authState";
@@ -16,12 +16,16 @@ afterEach(async () => {
 function fixture(
   autoConnect: boolean,
   options: ConstructorParameters<typeof BaileysConnection>[1] = {},
+  paired = false,
 ) {
   const originalConfig = { ...config.baileys };
   Object.assign(config.baileys, { autoConnect, maxRetries: 1, reconnectInterval: 1 });
   const saveCreds = spyOn({ save: async () => {} }, "save");
   const auth = spyOn(authState, "useAuthState").mockResolvedValue({
-    state: { creds: Baileys.initAuthCreds(), keys: { get: () => ({}), set: () => {} } },
+    state: {
+      creds: { ...Baileys.initAuthCreds(), registered: paired },
+      keys: { get: () => ({}), set: () => {} },
+    },
     saveCreds,
   });
   const version = spyOn(Baileys, "fetchLatestBaileysVersion").mockResolvedValue({
@@ -82,6 +86,13 @@ function fakeSocket(settings: Parameters<typeof Baileys.default>[0], emitQr: boo
     connect,
     waitForConnectionUpdate: Baileys.bindWaitForConnectionUpdate(ev),
     requestPairingCode: async () => "ABCD1234",
+    signalRepository: {
+      lidMapping: {
+        getPNsForLIDs: async (
+          _lids: string[],
+        ): Promise<Array<{ lid: string; pn: string }> | null> => null,
+      },
+    },
     destroy: spyOn(
       {
         release: async () => {
@@ -140,6 +151,164 @@ test.each([true, false])(
     expect(onConnectionClose).toHaveBeenCalledTimes(1);
   },
 );
+
+const nativeSetImmediate = setImmediate;
+const minute = 60_000;
+
+async function advance(ms: number) {
+  if (ms > 0) jest.advanceTimersByTime(ms);
+  // Let the async auth and on-disk store checks complete using real I/O.
+  for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => nativeSetImmediate(resolve));
+}
+
+test.each([true, false])(
+  "paired socket uses sequential 30/60/90-minute retry gaps (autoConnect=%s)",
+  async (autoConnect) => {
+    jest.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });
+    cleanups.push(() => {
+      jest.useRealTimers();
+    });
+    const { connection, sockets, onClosed } = fixture(autoConnect, {}, true);
+    config.baileys.maxRetries = 5;
+    await connection.connect();
+    for (const gap of [1, 1, 1, 1, 1, 30 * minute, 60 * minute, 90 * minute]) {
+      const count = sockets.length;
+      sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+      await advance(0);
+      expect(connection.nextRetryAt).toBe(Date.now() + gap);
+      await advance(gap - 1);
+      expect(sockets).toHaveLength(count);
+      await advance(1);
+      expect(sockets).toHaveLength(count + 1);
+    }
+    sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+    await onClosed;
+    expect(connection.nextRetryAt).toBeNull();
+    expect(sockets).toHaveLength(9);
+  },
+);
+
+test("successful reconnect resets the retry budget; logout stops future attempts", async () => {
+  jest.useFakeTimers();
+  cleanups.push(() => {
+    jest.useRealTimers();
+  });
+  const { connection, sockets, onClosed } = fixture(false, {}, true);
+  await connection.connect();
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+  await advance(0);
+  await advance(1);
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.unavailableService);
+  await advance(0);
+  expect(connection.nextRetryAt).toBe(Date.now() + 30 * minute);
+  await advance(30 * minute);
+  sockets.at(-1)?.ev.emit("connection.update", { connection: "open" });
+  await advance(0);
+  expect(connection.isConnected).toBe(true);
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+  await advance(0);
+  expect(connection.nextRetryAt).toBe(Date.now() + 1);
+  await advance(1);
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.loggedOut);
+  await onClosed;
+  await advance(180 * minute);
+  expect(sockets).toHaveLength(4);
+  expect(connection.nextRetryAt).toBeNull();
+});
+
+test("a failed long retry keeps its budget and destroying the session cancels the next retry", async () => {
+  jest.useFakeTimers();
+  cleanups.push(() => {
+    jest.useRealTimers();
+  });
+  const { connection, sockets, socketFactory, onConnectionClose } = fixture(true, {}, true);
+  await connection.connect();
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+  await advance(0);
+  await advance(1);
+  sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
+  await advance(0);
+  socketFactory.mockImplementationOnce(() => {
+    throw new Error("Startup failed");
+  });
+  await advance(30 * minute);
+  expect(connection.nextRetryAt).toBe(Date.now() + 60 * minute);
+  expect(onConnectionClose).not.toHaveBeenCalled();
+  connection.markDeleted();
+  await connection.destroy();
+  await advance(180 * minute);
+  expect(connection.nextRetryAt).toBeNull();
+  expect(socketFactory).toHaveBeenCalledTimes(3);
+  expect(onConnectionClose).toHaveBeenCalledTimes(1);
+});
+
+test("incoming message webhook includes only verified direct contact numbers and preserves WA keys", async () => {
+  const received = Promise.withResolvers<Record<string, unknown>>();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      received.resolve(await req.json());
+      return new Response("ok");
+    },
+  });
+  const previous = {
+    blockInternal: config.webhook.blockInternal,
+    allowedEvents: config.webhook.allowedEvents,
+  };
+  Object.assign(config.webhook, {
+    blockInternal: false,
+    allowedEvents: new Set(["MESSAGES_UPSERT"]),
+  });
+  cleanups.push(() => {
+    Object.assign(config.webhook, previous);
+    server.stop(true);
+  });
+  const { connection, sockets } = fixture(true, {
+    webhookUrl: `http://127.0.0.1:${server.port}`,
+    webhookSecret: "fixture-webhook-signature",
+    autoReadMessages: false,
+    includeMedia: false,
+  });
+  await connection.connect();
+  const mapped = "111111111111111@lid";
+  const unknown = "222222222222222@lid";
+  const paired = "333333333333333@lid";
+  const pn = "628123456789@s.whatsapp.net";
+  sockets[0]!.signalRepository.lidMapping.getPNsForLIDs = async (lids) => {
+    expect(lids).toEqual([mapped, unknown]);
+    return [{ lid: mapped, pn: "628999888777:0@s.whatsapp.net" }];
+  };
+  const keys = [
+    { id: "sig-map", remoteJid: mapped, fromMe: false },
+    { id: "no-map", remoteJid: unknown, fromMe: false },
+    { id: "packet-map", remoteJid: paired, remoteJidAlt: pn, fromMe: false },
+    { id: "phone", remoteJid: pn, fromMe: false },
+    { id: "group", remoteJid: "123@g.us", participant: mapped, fromMe: false },
+    { id: "out", remoteJid: mapped, fromMe: true },
+  ];
+  sockets[0]!.ev.emit("messages.upsert", {
+    type: "notify",
+    messages: keys.map((key) => ({
+      key,
+      message: { conversation: "fixture" },
+      messageTimestamp: 100,
+    })),
+  });
+  const payload = await received.promise;
+  expect(payload).toMatchObject({
+    event: "messages.upsert",
+    data: { messages: keys.map((key) => ({ key })) },
+    extra: {
+      contacts: [
+        { messageId: "sig-map", jid: mapped, phoneNumber: "628999888777" },
+        { messageId: "no-map", jid: unknown, phoneNumber: null },
+        { messageId: "packet-map", jid: paired, phoneNumber: "628123456789" },
+        { messageId: "phone", jid: pn, phoneNumber: "628123456789" },
+      ],
+    },
+  });
+});
 
 test("a real Baileys socket closing before QR settles pairing without an extra retry", async () => {
   const { connection, socketFactory, onClosed } = fixture(false, {
