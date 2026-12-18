@@ -1,9 +1,9 @@
-import type { AnyMessageContent } from "@whiskeysockets/baileys";
 import connectionManager from "@/baileys/connectionManager";
 import type { BroadcastJob, BroadcastMessage } from "@/baileys/types";
 import config from "@/config";
 import logger from "@/lib/logger";
 import { isRedisAvailable } from "@/lib/redis";
+import { prepareOutboundMessage } from "@/services/outboundMedia";
 import { asyncSleep, distributedDelay } from "@/utils/asyncSleep";
 import { formatPhone } from "@/utils/phone";
 import { errorToString } from "@/utils/validation";
@@ -151,7 +151,7 @@ async function processBroadcastJob(job: BroadcastJob): Promise<void> {
         job.progress = i + 1;
       } else {
         // Send message — no typing bubble per recipient unless explicitly enabled
-        await session.sendMessage(jid, message as AnyMessageContent, {
+        await session.sendMessage(jid, await prepareOutboundMessage(message), {
           simulateTyping: broadcastSimulateTyping(),
         });
         job.progress = i + 1;

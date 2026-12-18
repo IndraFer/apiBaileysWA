@@ -1512,8 +1512,10 @@ export class BaileysConnection {
           humanOwned: this.humanOwnedUntil(input.conversationId) > Date.now(),
           humanOwnedUntil: this.humanOwnedUntil(input.conversationId) || null,
         },
-        config.ai.serviceToken,
+        config.ai.agentWebhookSecret,
         ai.timeoutMs,
+        undefined,
+        true,
       );
       if (!result.ok) {
         recordDecision({
@@ -2257,7 +2259,9 @@ export class BaileysConnection {
       // Baileys can emit the outgoing upsert before the send promise settles.
       const messageId = generateMessageIDV2(this.user?.id);
       this.rememberApiSent(messageId);
-      const sent = await socket.sendMessage(receiver, message, {
+      // null disables the transport's implicit network preview for text.
+      const content = "text" in message ? { ...message, linkPreview: null } : message;
+      const sent = await socket.sendMessage(receiver, content, {
         quoted: options?.quoted,
         messageId,
       });
@@ -2337,10 +2341,8 @@ export class BaileysConnection {
   }
 
   async editMessage(jid: string, key: proto.IMessageKey, messageContent: AnyMessageContent) {
-    return this.safeSocket().sendMessage(jid, {
-      ...messageContent,
-      edit: key,
-    } as AnyMessageContent);
+    const content = "text" in messageContent ? { ...messageContent, linkPreview: null } : messageContent;
+    return this.safeSocket().sendMessage(jid, { ...content, edit: key } as AnyMessageContent);
   }
 
   async chatModify(mod: ChatModification, jid: string) {
@@ -2935,6 +2937,7 @@ export function buildWebhookHeaders(
   secret: string,
   rawBody: string,
   secondarySecret?: string,
+  signingOnly = false,
 ): { headers: Record<string, string>; error?: string } {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -2943,11 +2946,12 @@ export function buildWebhookHeaders(
   };
   // Legacy static token. Set WEBHOOK_INCLUDE_TOKEN=false once the receiver
   // verifies the HMAC signature; the secret then never travels on the wire.
-  if (secret && config.webhook.includeToken) {
+  const includeToken = !signingOnly && config.webhook.includeToken;
+  if (secret && includeToken) {
     headers["x-webhook-secret"] = secret;
     headers.Authorization = `Bearer ${secret}`;
   }
-  if (config.webhook.signatureMode !== "off") {
+  if (signingOnly || config.webhook.signatureMode !== "off") {
     if (!secret && config.webhook.signatureMode === "required") {
       return { headers, error: "Missing secret for required webhook signature mode" };
     }
@@ -2963,7 +2967,7 @@ export function buildWebhookHeaders(
   // Rotation grace: the new secret is available immediately without making the
   // primary headers unknown to receivers that have not been updated yet.
   if (secondarySecret) {
-    if (config.webhook.includeToken) headers["x-webhook-secret-new"] = secondarySecret;
+    if (includeToken) headers["x-webhook-secret-new"] = secondarySecret;
     if (config.webhook.signatureMode !== "off") {
       const timestamp = String(Date.now());
       const signature = createHmac("sha256", secondarySecret)
@@ -2982,6 +2986,7 @@ export async function deliverWebhookOnce(
   secret: string,
   timeoutMs = 30000,
   secondarySecret?: string,
+  signingOnly = false,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   // SSRF guard: validate the target before fetching (DNS-aware).
   const invalid = await resolveWebhookTarget(webhookUrl);
@@ -2990,7 +2995,7 @@ export async function deliverWebhookOnce(
   }
   try {
     const rawBody = JSON.stringify(payload);
-    const { headers, error: headerError } = buildWebhookHeaders(secret, rawBody, secondarySecret);
+    const { headers, error: headerError } = buildWebhookHeaders(secret, rawBody, secondarySecret, signingOnly);
     if (headerError) {
       return { ok: false, status: 0, error: headerError };
     }

@@ -1,11 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { decodeMetadataSecrets, encodeMetadataSecrets } from "@/baileys/authState/metadataSecrets";
+import { readAgentReplyTokens } from "@/lib/agentTokens";
 import { publicErrorMessage } from "@/lib/errorMessage";
 import { isPathInside } from "@/lib/pathSafe";
 import { isValidSessionId } from "@/lib/sessionId";
 import { isPrivateAddress, validateOutboundUrl } from "@/lib/urlGuard";
 import { activeWebhookSecrets } from "@/lib/webhookSecrets";
 import { hashToken, keyAllowsSession } from "@/services/apiKeys";
+
+test("agent reply credentials cannot be reused across sessions or reused as signing/global credentials", () => {
+  expect(readAgentReplyTokens('{"session-a":"one","session-b":"two"}').size).toBe(2);
+  expect(readAgentReplyTokens('{"session-a":"one","session-b":"one"}').size).toBe(0);
+  expect(readAgentReplyTokens('{"session-a":"one"}', "one").size).toBe(0);
+  expect(readAgentReplyTokens('{"session-a":null}').size).toBe(0);
+});
 
 describe("session id validation", () => {
   test("accepts the documented format", () => {
@@ -118,6 +127,39 @@ describe("webhook delivery guard", () => {
       expect(await resolveWebhookTarget("file:///etc/passwd")).toContain("scheme");
     } finally {
       config.webhook.blockInternal = previous;
+    }
+  });
+
+  test("agent delivery sends a verifiable signature and no legacy secret headers", async () => {
+    const config = (await import("@/config")).default;
+    const { deliverWebhookOnce } = await import("@/baileys/connection");
+    const previous = { ...config.webhook };
+    config.webhook.includeToken = true;
+    config.webhook.signatureMode = "off";
+    config.webhook.blockInternal = false;
+    const signingKey = "fixture-signing-key";
+    let received: { headers: Headers; body: string } | undefined;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        received = { headers: request.headers, body: await request.text() };
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      const delivered = await deliverWebhookOnce(server.url.href, { event: "message.inbound" }, signingKey, 3000, undefined, true);
+      expect(delivered.ok).toBe(true);
+      if (!received) throw new Error("Fixture did not receive the dispatch");
+      const { headers, body } = received;
+      expect(headers.has("Authorization")).toBe(false);
+      expect(headers.has("x-webhook-secret")).toBe(false);
+      const timestamp = headers.get("x-webhook-timestamp");
+      const signature = createHmac("sha256", signingKey).update(`${timestamp}.${body}`).digest("hex");
+      expect(headers.get("x-webhook-signature")).toBe(`sha256=${signature}`);
+    } finally {
+      server.stop(true);
+      Object.assign(config.webhook, previous);
     }
   });
 

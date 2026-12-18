@@ -3,11 +3,48 @@
  */
 import { z } from "zod";
 
+export const outboundMediaUrl = z.url({ protocol: /^https?$/ }).max(4096);
+const mediaSource = z.strictObject({ url: outboundMediaUrl });
+const variants = ["text", "image", "video", "audio", "document", "sticker", "location", "contacts", "poll"] as const;
+
+// Keep network sources explicit and reject SDK-only content/options at the HTTP boundary.
+export const outboundMessageSchema = z.strictObject({
+  text: z.string().max(65_536).optional(),
+  image: mediaSource.optional(),
+  video: mediaSource.optional(),
+  audio: mediaSource.optional(),
+  document: mediaSource.optional(),
+  sticker: mediaSource.optional(),
+  caption: z.string().max(65_536).optional(),
+  mimetype: z.string().max(255).optional(),
+  fileName: z.string().max(255).optional(),
+  ptt: z.boolean().optional(),
+  gifPlayback: z.boolean().optional(),
+  viewOnce: z.boolean().optional(),
+  mentions: z.array(z.string().max(128)).max(256).optional(),
+  location: z.strictObject({
+    degreesLatitude: z.number().min(-90).max(90),
+    degreesLongitude: z.number().min(-180).max(180),
+    name: z.string().max(256).optional(),
+    address: z.string().max(512).optional(),
+  }).optional(),
+  contacts: z.strictObject({
+    displayName: z.string().max(256).optional(),
+    contacts: z.array(z.strictObject({
+      displayName: z.string().max(256).optional(),
+      vcard: z.string().max(8192),
+    })).min(1).max(50),
+  }).optional(),
+  poll: z.strictObject({
+    name: z.string().min(1).max(1024),
+    values: z.array(z.string().min(1).max(1024)).min(2).max(12),
+    selectableCount: z.number().int().min(0).max(12).optional(),
+  }).optional(),
+}).refine((message) => variants.filter((field) => message[field] !== undefined).length === 1, "Provide exactly one supported message type");
+
 export const sendMessageSchema = z.object({
   receiver: z.string().min(1, "Receiver is required"),
-  message: z
-    .record(z.string(), z.unknown())
-    .refine((obj) => Object.keys(obj).length > 0, "Message content is required"),
+  message: outboundMessageSchema,
   isGroup: z.boolean().optional().default(false),
   quoted: z.any().optional(),
 });
@@ -21,7 +58,7 @@ export const sendBulkSchema = z.object({
     .array(
       z.object({
         receiver: z.string().min(1, "Receiver is required"),
-        message: z.record(z.string(), z.unknown()),
+        message: outboundMessageSchema,
         delay: z.number().positive().optional(),
       }),
     )
@@ -56,7 +93,7 @@ export const editMessageSchema = z.object({
     id: z.string().min(1),
     participant: z.string().optional(),
   }),
-  messageContent: z.record(z.string(), z.unknown()),
+  messageContent: z.strictObject({ text: z.string().min(1).max(65_536), mentions: z.array(z.string().max(128)).max(256).optional() }),
 });
 
 export const readMessagesSchema = z.object({

@@ -26,6 +26,9 @@ afterEach(async () => {
 
 async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = false) {
   const id = `takeover_test_${randomUUID()}`;
+  const agentUrl = config.ai.agentUrl;
+  config.ai.agentUrl = "https://example.invalid/agent";
+  cleanup.push(() => { config.ai.agentUrl = agentUrl; });
   const session = new BaileysConnection(id, {
     autoReadMessages: false,
     autoMarkOnline: false,
@@ -604,22 +607,25 @@ test("agent replies with a bare number are refused while the room is held", asyn
   const f = await fixture();
   const enabled = spyOn(connectionManager, "hasSession").mockReturnValue(true);
   const exists = spyOn(f.session, "isOnWhatsApp").mockResolvedValue(true);
-  const token = config.ai.serviceToken;
+  const tokens = config.ai.replyTokens;
   const globalToken = config.auth.globalToken;
-  config.ai.serviceToken = "fixture-agent-token";
-  config.auth.globalToken = "fixture-global-token";
+  config.ai.replyTokens = new Map([[f.id, "fixture-agent-token"], ["other-session", "other-fixture-token"]]);
+  config.auth.globalToken = "";
   cleanup.push(() => {
     enabled.mockRestore();
     exists.mockRestore();
-    config.ai.serviceToken = token;
+    config.ai.replyTokens = tokens;
     config.auth.globalToken = globalToken;
   });
-  const reply = (receiver = "628111001001", sourceTimestamp?: number) =>
-    agentRoutes.request(`/${f.id}/reply`, {
+  const reply = (receiver = "628111001001", sourceTimestamp?: number, sessionId = f.id) =>
+    agentRoutes.request(`/${sessionId}/reply`, {
       method: "POST",
       headers: { Authorization: "Bearer fixture-agent-token", "Content-Type": "application/json" },
       body: JSON.stringify({ receiver, message: { text: "Agent reply" }, sourceTimestamp }),
     });
+  expect((await reply(phone, undefined, "other-session")).status).toBe(401);
+  expect(enabled).not.toHaveBeenCalled();
+  expect(exists).not.toHaveBeenCalled();
   await f.takeover();
   expect((await reply()).status).toBe(409);
   expect((await reply(lid)).status).toBe(409);

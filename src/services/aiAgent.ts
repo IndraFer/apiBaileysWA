@@ -158,6 +158,10 @@ export function serializeCredentials(apiKey: string, endpoints: ToolCredentials)
   return JSON.stringify({ apiKey, endpoints });
 }
 
+export function isApprovedAgentUrl(url: string): boolean {
+  return !!url && (url === config.ai.agentUrl || config.ai.allowedAgentUrls.includes(url));
+}
+
 /** Merge per-number settings over the global env defaults. */
 export function resolveAiConfig(override?: AiAgentConfig): ResolvedAiConfig {
   const stored = override ?? {};
@@ -177,7 +181,9 @@ export function resolveAiConfig(override?: AiAgentConfig): ResolvedAiConfig {
     maxTokens: stored.maxTokens ?? config.ai.maxTokens,
     timeoutMs: stored.timeoutMs ?? config.ai.timeoutMs,
     toolMaxRounds: stored.toolMaxRounds ?? config.ai.toolMaxRounds,
-    agentUrl: stored.agentUrl || config.ai.agentUrl,
+    agentUrl: stored.agentUrl
+      ? (isApprovedAgentUrl(stored.agentUrl) ? stored.agentUrl : "")
+      : config.ai.agentUrl,
     systemInstruction: stored.systemInstruction || "",
     ragEndpoints: stored.ragEndpoints ?? [],
     credentials: credentials.endpoints ?? {},

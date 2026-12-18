@@ -1,4 +1,5 @@
 import type { LevelWithSilentOrString } from "pino";
+import { readAgentReplyTokens } from "@/lib/agentTokens";
 
 const {
   NODE_ENV,
@@ -132,7 +133,9 @@ const {
   ROUTING_HUMAN_IDLE_MS,
   ROUTING_HANDOFF_PAUSE_MS,
   AI_AGENT_URL,
-  AI_SERVICE_TOKEN,
+  AI_AGENT_ALLOWED_URLS,
+  AI_AGENT_WEBHOOK_SECRET,
+  AI_AGENT_REPLY_TOKENS,
   AI_DRIVER,
   AI_MODE,
   AI_BASE_URL,
@@ -544,8 +547,10 @@ const config = {
       maxInputChars: AI_GUARD_MAX_INPUT_CHARS ? Number(AI_GUARD_MAX_INPUT_CHARS) : 4000,
     },
     agentUrl: AI_AGENT_URL || "",
-    /** Service identity for gateway -> API internal calls (not per-user). */
-    serviceToken: AI_SERVICE_TOKEN || "",
+    allowedAgentUrls: (AI_AGENT_ALLOWED_URLS || "").split(",").map((url) => url.trim()).filter(Boolean),
+    /** Reply credentials are never sent on outbound agent events. */
+    replyTokens: readAgentReplyTokens(AI_AGENT_REPLY_TOKENS, AI_AGENT_WEBHOOK_SECRET, AUTH_GLOBAL_TOKEN),
+    agentWebhookSecret: AI_AGENT_WEBHOOK_SECRET || "",
   },
 
   broadcast: {

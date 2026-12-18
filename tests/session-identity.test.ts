@@ -318,15 +318,16 @@ test("legacy body sends require scope before looking up a session", async () => 
   const conn = spyOn(connectionManager, "getSession").mockReturnValue({
     sendMessage: send,
   } as unknown as ReturnType<typeof connectionManager.getSession>);
-  const request = (id: string, headers = { Authorization: "Bearer fixture" }) =>
+  const request = (id: string, headers = { Authorization: "Bearer fixture" }, message: unknown = { text: "Hello" }) =>
     chatRoutes.request(
       "/send",
-      jsonRequest(headers, { sessionId: id, receiver: "12345@lid", message: { text: "Hello" } }),
+      jsonRequest(headers, { sessionId: id, receiver: "12345@lid", message }),
     );
   try {
     expect((await request(sessionId, { Authorization: "" })).status).toBe(401);
     expect((await request("not a session id")).status).toBe(400);
     expect((await request("other-session")).status).toBe(403);
+    expect((await request(sessionId, undefined, { document: { url: "fixture.txt" } })).status).toBe(400);
     expect(exists).not.toHaveBeenCalled();
     expect(conn).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
@@ -340,6 +341,30 @@ test("legacy body sends require scope before looking up a session", async () => 
     exists.mockRestore();
     conn.mockRestore();
     send.mockRestore();
+  }
+});
+
+test("agent destinations require both admin permission and an operator-approved URL", async () => {
+  const id = "agent-session-fixture";
+  const owner = spyOn(sessionOwners, "getSessionOwner").mockReturnValue("fixture-manager");
+  const lookup = spyOn(connectionManager, "getSession");
+  const previous = config.ai.agentUrl;
+  const approved = "https://agent.example.invalid/approved";
+  config.ai.agentUrl = approved;
+  const request = async (role: "admin" | "manager", agentUrl: string) =>
+    dashboardApi.request(`/sessions/${id}/ai-config`, {
+      method: "PATCH",
+      headers: await dashboardHeaders(role),
+      body: JSON.stringify({ ai: { agentUrl } }),
+    });
+  try {
+    expect((await request("manager", approved)).status).toBe(403);
+    expect((await request("admin", "https://agent.example.invalid/other")).status).toBe(400);
+    expect(lookup).not.toHaveBeenCalled();
+  } finally {
+    config.ai.agentUrl = previous;
+    owner.mockRestore();
+    lookup.mockRestore();
   }
 });
 

@@ -3,6 +3,8 @@ import connectionManager from "@/baileys/connectionManager";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { sessionValidator } from "@/middleware/sessionValidator";
+import { outboundMediaUrl } from "@/schemas/chat";
+import { fetchOutboundMedia, OutboundMediaError } from "@/services/outboundMedia";
 import { extractPhone, formatPhone } from "@/utils/phone";
 
 const profileRoutes = new Hono();
@@ -89,7 +91,9 @@ profileRoutes.patch("/:sessionId/name", sessionValidator, async (c) => {
  */
 profileRoutes.patch("/:sessionId/picture", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => null);
+  const url = outboundMediaUrl.safeParse(body?.url);
+  if (!url.success) return error(c, "Invalid image URL", 400);
 
   try {
     const session = connectionManager.getSession(sessionId);
@@ -97,9 +101,10 @@ profileRoutes.patch("/:sessionId/picture", sessionValidator, async (c) => {
     if (!user) return error(c, "User info not available", 404);
 
     const phone = extractPhone(user.id);
-    await session.updateProfilePicture(`${phone}@s.whatsapp.net`, { url: body.url });
+    await session.updateProfilePicture(`${phone}@s.whatsapp.net`, await fetchOutboundMedia(url.data));
     return success(c, null, "Profile picture updated");
   } catch (err) {
+    if (err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, `Failed to update picture: ${(err as Error).message}`);
   }
 });

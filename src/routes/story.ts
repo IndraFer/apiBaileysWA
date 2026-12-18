@@ -3,6 +3,8 @@ import connectionManager from "@/baileys/connectionManager";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { sessionValidator } from "@/middleware/sessionValidator";
+import { outboundMessageSchema } from "@/schemas/chat";
+import { OutboundMediaError, prepareOutboundMessage } from "@/services/outboundMedia";
 import { formatPhone } from "@/utils/phone";
 
 const storyRoutes = new Hono();
@@ -15,8 +17,10 @@ storyRoutes.use("*", authMiddleware);
  */
 storyRoutes.post("/:sessionId/share", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json();
-  const { receiver, message } = body;
+  const body = await c.req.json().catch(() => null);
+  const receiver = body?.receiver;
+  const message = outboundMessageSchema.safeParse(body?.message);
+  if (!message.success) return error(c, message.error.issues[0].message, 400);
 
   try {
     const session = connectionManager.getSession(sessionId);
@@ -46,10 +50,11 @@ storyRoutes.post("/:sessionId/share", sessionValidator, async (c) => {
       finalReceivers.push(formatPhone(receiver));
     }
 
-    await session.sendMessage(statusJid, message, {} as never);
+    await session.sendMessage(statusJid, await prepareOutboundMessage(message.data));
 
     return success(c, null, "Story shared successfully");
   } catch (err) {
+    if (err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, `Failed to share story: ${(err as Error).message}`);
   }
 });

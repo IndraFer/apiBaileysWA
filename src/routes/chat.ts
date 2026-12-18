@@ -40,6 +40,7 @@ import {
   listBroadcastJobs,
 } from "@/services/broadcastQueue";
 import { handoverDeadlines } from "@/services/chatRoomWork";
+import { OutboundMediaError, prepareOutboundMessage } from "@/services/outboundMedia";
 import { resolveRoutingConfig } from "@/services/routing";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
@@ -76,7 +77,7 @@ export async function sendMessageHandler(
     }
   }
 
-  return session.sendMessage(jid, payload.message as AnyMessageContent, {
+  return session.sendMessage(jid, await prepareOutboundMessage(payload.message), {
     quoted: payload.quoted as WAMessage,
   });
 }
@@ -108,7 +109,7 @@ chatRoutes.post("/send", sendRateLimit, async (c) => {
       return error(c, err.message, 404);
     }
     const messageText = (err as Error).message;
-    if (err instanceof InvalidChatReceiver || messageText.includes("not registered on WhatsApp")) {
+    if (err instanceof InvalidChatReceiver || err instanceof OutboundMediaError || messageText.includes("not registered on WhatsApp")) {
       return error(c, messageText, 400);
     }
     return error(c, `Failed to send message: ${messageText}`);
@@ -163,7 +164,7 @@ chatRoutes.post("/:sessionId/send", sessionValidator, sendRateLimit, async (c) =
     if (err instanceof BaileysNotConnectedError) {
       return error(c, err.message, 404);
     }
-    if (err instanceof InvalidChatReceiver) return error(c, err.message, 400);
+    if (err instanceof InvalidChatReceiver || err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, `Failed to send message: ${(err as Error).message}`);
   }
 });

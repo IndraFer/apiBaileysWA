@@ -12,6 +12,7 @@ import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import { validateOutboundUrl } from "@/lib/urlGuard";
 import type { UnifiedSendInput } from "@/schemas/message";
+import { fetchOutboundMedia, OutboundMediaError } from "@/services/outboundMedia";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
 export type SendErrorStatus = 400 | 403 | 404 | 409 | 429 | 504;
@@ -147,15 +148,23 @@ function assertMediaUrl(url: string): void {
   }
 }
 
-function contentFor(input: UnifiedSendInput): AnyMessageContent {
+async function mediaBytes(url: string): Promise<Buffer> {
+  assertMediaUrl(url);
+  try {
+    return await fetchOutboundMedia(url);
+  } catch (error) {
+    if (!(error instanceof OutboundMediaError)) throw error;
+    throw new MessageSendError(error.message, { code: "MEDIA_URL_BLOCKED", field: "media.url" });
+  }
+}
+
+async function contentFor(input: UnifiedSendInput): Promise<AnyMessageContent> {
   switch (input.type) {
     case "image":
-      assertMediaUrl(input.media?.url ?? "");
-      return { image: { url: input.media?.url ?? "" }, caption: input.messages };
+      return { image: await mediaBytes(input.media?.url ?? ""), caption: input.messages };
     case "document":
-      assertMediaUrl(input.media?.url ?? "");
       return {
-        document: { url: input.media?.url ?? "" },
+        document: await mediaBytes(input.media?.url ?? ""),
         mimetype: input.media?.mimetype ?? "application/octet-stream",
         fileName: input.media?.filename ?? "document",
         caption: input.messages,
@@ -212,7 +221,7 @@ export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendIn
     }
   }
 
-  const result = await session.sendMessage(jid, contentFor(input), {
+  const result = await session.sendMessage(jid, await contentFor(input), {
     quoted: input.quoted as WAMessage | undefined,
   });
 

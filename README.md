@@ -659,7 +659,7 @@ With `ai.driver = "webhook"` the inbound event is handed to an external agent.
 That agent must answer through a route that re-checks ownership at send time:
 
 ```text
-POST /agent/:sessionId/reply      Authorization: Bearer <AI_SERVICE_TOKEN>
+POST /agent/:sessionId/reply      Authorization: Bearer <session reply token>
 ```
 
 It answers `409` with `{ humanOwned: true, humanOwnedUntil }` while a human owns
@@ -667,12 +667,24 @@ the conversation (`humanOwnedUntil: null` for an open handover). After a handove
 resolves, include `sourceTimestamp` in the reply body: copy the inbound agent
 payload's `timestamp` (epoch milliseconds), not the current time. Replies with
 missing or older timestamps are refused for recently resolved rooms. The
-endpoint is disabled (`404`) when `AI_SERVICE_TOKEN` is empty. This
-is deliberately separate from `/chats/:sessionId/send`: blocking the generic send
+endpoint is disabled (`404`) when no reply tokens are configured. It rejects a
+reply token presented for another session (`401`). This is deliberately separate
+from `/chats/:sessionId/send`: blocking the generic send
 route during a takeover would also block legitimate transactional traffic, which
 cannot be told apart from an agent reply.
 
-> **Migration required.** The takeover check applies only to agents that call
+> **Credential migration required.** Remove and rotate the former `AI_SERVICE_TOKEN`.
+> Set `AI_AGENT_REPLY_TOKENS` to a JSON object mapping each stable session ID
+> to a new, unique random token; configure the receiver with the matching reply
+> token for each session. Use a different `AI_AGENT_WEBHOOK_SECRET` to sign dispatches.
+> Verify `x-webhook-signature` as HMAC-SHA256 over `<timestamp>.<raw JSON body>`
+> with `x-webhook-timestamp`, enforcing freshness. Dispatches never carry a reply
+> token or legacy bearer/secret headers. Only dashboard admins can change a
+> session override. `AI_AGENT_URL` and the exact URLs in `AI_AGENT_ALLOWED_URLS`
+> are approved targets; an existing unapproved override stops dispatching until
+> it is approved or cleared.
+>
+> **Reply endpoint migration.** The takeover check applies only to agents that call
 > this endpoint. An existing agent that keeps posting to
 > `/chats/:sessionId/send` still replies during a human takeover — that route
 > stays open for business traffic and cannot distinguish the two.
@@ -815,10 +827,15 @@ old key.
   routes, connection manager, auth-state files and Redis keys. A malformed id
   cannot escape `sessions/`, so delete/metadata operations cannot touch other
   files.
-- **Media URLs are checked before sending** (`MEDIA_BLOCK_INTERNAL`, default
-  true): a `/messages` request that points at localhost, a private range or a
-  link-local host returns `400 MEDIA_URL_BLOCKED` instead of making the server
-  fetch it.
+- **Outbound media is fetched by the gateway**, not interpreted as a path by
+  Baileys. Use explicit HTTP(S) URLs (`{ "url": "https://…" }` for legacy
+  attachments). The gateway dials a resolved address directly, rejects redirects,
+  and caps each download at 16 MiB. `MEDIA_BLOCK_INTERNAL=true` (the default)
+  rejects private and loopback destinations; only disable it on trusted networks.
+  Legacy send payloads must contain exactly one supported type: text, image,
+  video, audio, document, sticker, location, contacts, or poll. SDK-only fields
+  are rejected, and message edits accept text and mentions only. Text still
+  sends normally, but Baileys no longer fetches link previews automatically.
 - **API keys are stored hashed** and resolved with a single Redis `HGET` (or the
   cached file store) plus one legacy `GET`; the auth path no longer runs
   `KEYS`/full scans, and `lastUsedAt` is written at most once per minute per key.

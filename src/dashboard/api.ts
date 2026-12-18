@@ -60,6 +60,7 @@ import { isValidSessionId } from "@/lib/sessionId";
 import { activeWebhookSecrets } from "@/lib/webhookSecrets";
 import { aiConfigPatchSchema, createSessionSchema } from "@/schemas/session";
 import {
+  isApprovedAgentUrl,
   parseEndpointCredentials,
   readStoredCredentials,
   serializeCredentials,
@@ -1157,6 +1158,12 @@ dashboardApi.patch("/sessions/:sessionId/ai-config", async (c) => {
       },
       400,
     );
+  }
+
+  const agentUrl = parsed.data.ai?.agentUrl;
+  if (agentUrl !== undefined) {
+    if (!isAdminUser(c)) return error(c, "Only admins may set the agent URL", 403);
+    if (agentUrl && !isApprovedAgentUrl(agentUrl)) return error(c, "Agent URL is not approved", 400);
   }
 
   try {

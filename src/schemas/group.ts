@@ -2,6 +2,7 @@
  * Zod Validation Schemas — Group Routes
  */
 import { z } from "zod";
+import { outboundMediaUrl, outboundMessageSchema } from "@/schemas/chat";
 
 export const groupCreateSchema = z.object({
   groupName: z.string().min(1, "Group name is required").max(100),
@@ -15,9 +16,7 @@ export const groupParticipantsSchema = z.object({
 
 export const groupSendSchema = z.object({
   receiver: z.string().min(1, "Group JID is required"),
-  message: z
-    .record(z.string(), z.unknown())
-    .refine((obj) => Object.keys(obj).length > 0, "Message content is required"),
+  message: outboundMessageSchema,
 });
 
 export const groupSubjectSchema = z.object({
@@ -33,7 +32,7 @@ export const groupSettingSchema = z.object({
 });
 
 export const groupProfilePictureSchema = z.object({
-  url: z.string().url("Invalid image URL"),
+  url: outboundMediaUrl,
 });
 
 export const groupAcceptInviteSchema = z.object({

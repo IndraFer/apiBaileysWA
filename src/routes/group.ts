@@ -1,4 +1,3 @@
-import type { AnyMessageContent } from "@whiskeysockets/baileys";
 import { Hono } from "hono";
 import connectionManager from "@/baileys/connectionManager";
 import { error, success } from "@/lib/response";
@@ -15,6 +14,7 @@ import {
   groupSettingSchema,
   groupSubjectSchema,
 } from "@/schemas/group";
+import { fetchOutboundMedia, OutboundMediaError, prepareOutboundMessage } from "@/services/outboundMedia";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
 const groupRoutes = new Hono();
@@ -99,9 +99,10 @@ groupRoutes.post("/:sessionId/send", sessionValidator, sendRateLimit, async (c) 
   try {
     const session = connectionManager.getSession(sessionId);
     const jid = formatGroup(receiver);
-    await session.sendMessage(jid, message as AnyMessageContent);
+    await session.sendMessage(jid, await prepareOutboundMessage(message));
     return success(c, null, "Message sent to group");
   } catch (err) {
+    if (err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, `Failed to send group message: ${(err as Error).message}`);
   }
 });
@@ -193,9 +194,10 @@ groupRoutes.patch("/:sessionId/profile-picture/:jid", sessionValidator, async (c
 
   try {
     const session = connectionManager.getSession(sessionId);
-    await session.updateProfilePicture(jid, { url: parsed.data.url });
+    await session.updateProfilePicture(jid, await fetchOutboundMedia(parsed.data.url));
     return success(c, null, "Group profile picture updated");
   } catch (err) {
+    if (err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, `Failed to update profile picture: ${(err as Error).message}`);
   }
 });
