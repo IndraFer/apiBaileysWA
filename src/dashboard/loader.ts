@@ -10,6 +10,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { extname, join, resolve } from "node:path";
 import type { Hono } from "hono";
 import config from "@/config";
@@ -22,6 +23,7 @@ const DASHBOARD_UI_DIR = join(process.cwd(), "src", "dashboard-ui");
 
 /** Version shown in the login footer; a placeholder keeps the markup static. */
 const APP_VERSION_PLACEHOLDER = "__APP_VERSION__";
+const SOCIAL_URLS_PLACEHOLDER = "<!-- DASHBOARD_SOCIAL_URLS -->";
 let cachedVersion = "v1.0.0";
 try {
   const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf-8")) as {
@@ -32,13 +34,44 @@ try {
   /* keep the fallback */
 }
 
-/**
- * Serve index.html with the package version substituted. Done here rather than
- * with an inline script, which the dashboard CSP would refuse to run.
- */
+/** Only the operator can choose absolute link-preview URLs, never request headers. */
+function socialUrls(): string {
+  const raw = config.dashboard.publicOrigin;
+  if (!raw) return "";
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) return "";
+
+  // URL canonicalizes IDNs. Allow only a DNS name or an IP literal before
+  // using the serialized origin in quoted HTML attributes.
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!/^[a-z0-9.-]+$/i.test(host) && !isIP(host)) return "";
+  const dashboard = `${url.origin}/dashboard/`;
+  const image = `${dashboard}open-graph.png`;
+  const alt = "WhatsApp API Gateway: unofficial, self-hosted, built with Hono and TypeScript. Runs on Bun or Node.js.";
+  return [
+    `<link rel="canonical" href="${dashboard}" />`,
+    `<meta property="og:url" content="${dashboard}" />`,
+    `<meta property="og:image" content="${image}" />`,
+    ...(url.protocol === "https:" ? [`<meta property="og:image:secure_url" content="${image}" />`] : []),
+    '<meta property="og:image:type" content="image/png" />',
+    '<meta property="og:image:width" content="1200" />',
+    '<meta property="og:image:height" content="630" />',
+    `<meta property="og:image:alt" content="${alt}" />`,
+    `<meta name="twitter:image" content="${image}" />`,
+    `<meta name="twitter:image:alt" content="${alt}" />`,
+  ].join("\n\t\t");
+}
+
+/** Render metadata on the server so preview crawlers and CSP need no script. */
 async function serveIndex(htmlPath: string): Promise<Response> {
   const html = await readFile(htmlPath, "utf-8");
-  return new Response(html.replaceAll(APP_VERSION_PLACEHOLDER, cachedVersion), {
+  return new Response(html.replaceAll(APP_VERSION_PLACEHOLDER, cachedVersion).replace(SOCIAL_URLS_PLACEHOLDER, socialUrls), {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 }
@@ -90,7 +123,7 @@ export function loadDashboard(app: Hono): boolean {
 
     // Strip /dashboard/ prefix to get relative file path
     const filePath = rawPath.replace(/^\/dashboard\//, "");
-    if (!filePath) {
+    if (!filePath || filePath === "index.html") {
       const indexPath = join(DASHBOARD_UI_DIR, "index.html");
       return serveIndex(indexPath);
     }

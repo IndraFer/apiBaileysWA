@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Add dashboard link previews for **WhatsApp API Gateway** and a dedicated Apple touch icon. Configure `DASHBOARD_PUBLIC_ORIGIN` to publish absolute Open Graph and X/Twitter image URLs.
+
 ### Security
 
 - Enforce session scope on legacy sends and dashboard event snapshots and streams. Chat Rooms uses a separate session-scoped activity stream.

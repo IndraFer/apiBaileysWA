@@ -81,6 +81,7 @@ const {
   TRUST_PROXY,
   DASHBOARD_ENABLED,
   DASHBOARD_BOOTSTRAP_TOKEN,
+  DASHBOARD_PUBLIC_ORIGIN,
   DASHBOARD_REGISTRATION_ENABLED,
   DASHBOARD_REGISTRATION_REQUIRE_APPROVAL,
   DASHBOARD_JWT_SECRET,
@@ -680,6 +681,7 @@ const config = {
   dashboard: {
     enabled: DASHBOARD_ENABLED ? DASHBOARD_ENABLED === "true" : true,
     bootstrapToken: DASHBOARD_BOOTSTRAP_TOKEN?.trim() || "",
+    publicOrigin: DASHBOARD_PUBLIC_ORIGIN?.trim() || "",
     registrationEnabled: DASHBOARD_REGISTRATION_ENABLED === "true",
     registrationRequireApproval: DASHBOARD_REGISTRATION_REQUIRE_APPROVAL === "true",
     /**

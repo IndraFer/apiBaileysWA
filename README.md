@@ -1083,6 +1083,16 @@ MAX_SESSIONS_PER_MANAGER=5
 CSP_REPORT_ONLY=false
 ```
 
+### Dashboard Link Previews
+
+Set `DASHBOARD_PUBLIC_ORIGIN=https://gateway.example.com` to publish absolute
+Open Graph and X/Twitter image URLs and the canonical `/dashboard/` URL. Use
+only the public origin, without a path, query, fragment, or credentials. The
+HTML title, descriptions, favicon, and Apple touch icon also work without this
+setting. The link preview is served from [open-graph.png](src/dashboard-ui/open-graph.png);
+external preview crawlers must be able to reach that asset on the configured
+origin. Preview metadata does not change dashboard access controls.
+
 ### Initial Setup
 
 1. On a fresh install, generate a temporary `DASHBOARD_BOOTSTRAP_TOKEN` with
