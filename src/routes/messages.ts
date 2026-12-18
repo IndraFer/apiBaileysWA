@@ -9,12 +9,13 @@
  * `requestId` recorded in the audit log. That lets a calling LLM correct itself
  * instead of retrying blindly.
  */
+import { createHash } from "node:crypto";
 import { type Context, Hono } from "hono";
 import config from "@/config";
 import { success } from "@/lib/response";
 import { isValidSessionId } from "@/lib/sessionId";
 import { type AuthData, enforcedAuthMiddleware } from "@/middleware/auth";
-import { apiKeyRateLimit, sendRateLimit } from "@/middleware/rateLimit";
+import { apiKeyRateLimit, getClientIp, sendRateLimit } from "@/middleware/rateLimit";
 import { unifiedSendJsonSchema, unifiedSendSchema } from "@/schemas/message";
 import { maskReceiver, recordApiCall } from "@/services/apiAuditLog";
 import { MessageSendError, sendUnifiedMessage, withTimeout } from "@/services/messageSender";
@@ -38,6 +39,7 @@ interface FailureExtra {
   field?: string;
   hint?: string;
   details?: Record<string, unknown>;
+  retryable?: boolean;
 }
 
 function failure(c: Context, extra: FailureExtra) {
@@ -50,7 +52,7 @@ function failure(c: Context, extra: FailureExtra) {
       field: extra.field,
       hint: extra.hint,
       details: extra.details,
-      retryable: extra.status === 409 || extra.status >= 500,
+      retryable: extra.retryable ?? (extra.status === 409 || extra.status >= 500),
       requestId: extra.requestId,
     },
     extra.status as 400,
@@ -60,6 +62,16 @@ function failure(c: Context, extra: FailureExtra) {
 messageRoutes.use("*", enforcedAuthMiddleware);
 
 const inFlight = new Map<string, number>();
+const IDEMPOTENCY_TTL_MS = 15 * 60_000;
+const MAX_IDEMPOTENCY_KEYS = 4096;
+type SendResult = Awaited<ReturnType<typeof sendUnifiedMessage>>;
+interface SendRecord {
+  digest: string;
+  expiresAt?: number;
+  result?: SendResult;
+  failed?: boolean;
+}
+const sends = new Map<string, SendRecord>();
 
 function acquireSlot(session: string): boolean {
   const current = inFlight.get(session) ?? 0;
@@ -80,7 +92,13 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
   const requestId =
     c.req.header("x-request-id") ??
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const body = await c.req.json().catch(() => ({}));
+  const rawBody = await c.req.text().catch(() => "");
+  let body: unknown;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    body = {};
+  }
 
   const audit = (
     status: number,
@@ -96,11 +114,8 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
       type: info.type,
       status,
       latencyMs: Date.now() - startedAt,
-      ip:
-        c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ??
-        c.req.header("x-real-ip") ??
-        "unknown",
-      body: config.auditLog.body ? JSON.stringify(body).slice(0, 2000) : undefined,
+      ip: getClientIp(c),
+      body: config.auditLog.body ? rawBody.slice(0, 2000) : undefined,
     });
   };
 
@@ -137,6 +152,70 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
     });
   }
 
+  const key = c.req.header("Idempotency-Key");
+  const auditInfo = { session, receiver: input.receiver, type: input.type };
+  const reject = (extra: Omit<FailureExtra, "requestId">) => {
+    audit(extra.status, auditInfo);
+    return failure(c, { ...extra, requestId });
+  };
+  if (key !== undefined && !/^[A-Za-z0-9._~-]{1,128}$/.test(key)) {
+    return reject({
+      status: 400,
+      code: "INVALID_IDEMPOTENCY_KEY",
+      message:
+        "Idempotency-Key must contain 1–128 letters, digits, dots, underscores, tildes, or hyphens.",
+    });
+  }
+  const recordKey =
+    key === undefined ? undefined : JSON.stringify([session, auth?.keyId ?? null, key]);
+  const digest = recordKey ? createHash("sha256").update(rawBody).digest("hex") : "";
+  if (recordKey) {
+    const now = Date.now();
+    const previous = sends.get(recordKey);
+    if (previous?.expiresAt !== undefined && previous.expiresAt <= now) sends.delete(recordKey);
+    else if (previous) {
+      if (previous.digest !== digest)
+        return reject({
+          status: 409,
+          code: "IDEMPOTENCY_CONFLICT",
+          message: "Idempotency-Key was already used for a different request",
+          retryable: false,
+        });
+      if (previous.result) {
+        audit(200, auditInfo);
+        return success(c, previous.result, "Message sent successfully");
+      }
+      if (previous.failed)
+        return reject({
+          status: 500,
+          code: "SEND_FAILED",
+          message: "The original send failed with unknown delivery status",
+          retryable: false,
+          details: { delivery: "unknown" },
+        });
+      return reject({
+        status: 409,
+        code: "SEND_PENDING",
+        message: "The original send is still in flight",
+        hint: "Repeat with the same Idempotency-Key to check its result.",
+        retryable: true,
+        details: { delivery: "pending" },
+      });
+    }
+    if (sends.size >= MAX_IDEMPOTENCY_KEYS) {
+      for (const [id, value] of sends) {
+        if (value.expiresAt !== undefined && value.expiresAt <= now) sends.delete(id);
+      }
+      if (sends.size >= MAX_IDEMPOTENCY_KEYS)
+        return reject({
+          status: 429,
+          code: "IDEMPOTENCY_CAPACITY",
+          message: "Too many sends are being tracked",
+          retryable: true,
+        });
+    }
+  }
+
   try {
     if (!acquireSlot(session)) {
       audit(429, { session, receiver: input.receiver, type: input.type });
@@ -146,17 +225,36 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
         message: `Session "${session}" already has ${config.send.maxConcurrent} sends in flight`,
         hint: "Retry after a short delay; consider queueing sends on your side instead of firing them concurrently.",
         details: { session, maxConcurrent: config.send.maxConcurrent },
+        retryable: true,
         requestId,
       });
     }
 
-    try {
-      const data = await withTimeout(sendUnifiedMessage(session, input), config.send.timeoutMs);
-      audit(200, { session, receiver: data.to, type: input.type });
-      return success(c, data, "Message sent successfully");
-    } finally {
-      releaseSlot(session);
-    }
+    const record: SendRecord | undefined = recordKey ? { digest } : undefined;
+    if (recordKey && record) sends.set(recordKey, record);
+    const abort = new AbortController();
+    const operation = sendUnifiedMessage(session, input, abort.signal)
+      .then(
+        (data) => {
+          if (record) record.result = data;
+          return data;
+        },
+        (error: unknown) => {
+          if (record && recordKey) {
+            // Typed send errors are raised before handing a message to the socket.
+            if (error instanceof MessageSendError) sends.delete(recordKey);
+            else record.failed = true;
+          }
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (record) record.expiresAt = Date.now() + IDEMPOTENCY_TTL_MS;
+        releaseSlot(session);
+      });
+    const data = await withTimeout(operation, config.send.timeoutMs, abort);
+    audit(200, { session, receiver: data.to, type: input.type });
+    return success(c, data, "Message sent successfully");
   } catch (err) {
     if (err instanceof MessageSendError) {
       audit(err.status, { session, receiver: input.receiver, type: input.type });
@@ -168,18 +266,19 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
         field: err.field,
         hint: err.hint,
         details: err.details,
+        retryable: err.retryable,
         requestId,
       });
     }
 
     audit(500, { session, receiver: input.receiver, type: input.type });
-    const message = (err as Error).message;
     return failure(c, {
       status: 500,
       code: "SEND_FAILED",
-      message: `Failed to send message: ${message}`,
-      hint: "Retry once; if it keeps failing, share this requestId with the administrator to check the server logs.",
-      details: { session, type: input.type },
+      message: "Failed to send message; delivery is unknown",
+      hint: "Check delivery before resubmitting. Share this requestId with the administrator if needed.",
+      details: { session, type: input.type, delivery: "unknown" },
+      retryable: false,
       requestId,
     });
   }

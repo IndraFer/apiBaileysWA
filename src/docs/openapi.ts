@@ -290,6 +290,13 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
           description:
             "Canonical path. /messages remains as an alias. Requires an API key scoped to exactly one session. The sender always comes from the key; any from field is ignored. Group targets require ALLOW_GROUP_SEND=true (and ALLOWED_GROUP_JIDS when set). A public JSON Schema is available at /api/v1/messages/schema.",
           security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          parameters: [{
+            in: "header",
+            name: "Idempotency-Key",
+            required: false,
+            description: "Reuse the same key, API credential, and body to check a pending send or replay its result. Scoped to this gateway process; completed results expire after 15 minutes.",
+            schema: { type: "string", pattern: "^[A-Za-z0-9._~-]{1,128}$" },
+          }],
           requestBody: {
             required: true,
             content: {
@@ -358,7 +365,7 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
               },
             },
             400: {
-              description: "INVALID_REQUEST or RECEIVER_NOT_ON_WHATSAPP",
+              description: "INVALID_REQUEST, INVALID_IDEMPOTENCY_KEY or RECEIVER_NOT_ON_WHATSAPP",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },
@@ -376,13 +383,20 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
               },
             },
             409: {
-              description: "SESSION_NOT_CONNECTED (retryable)",
+              description: "SESSION_NOT_CONNECTED, SEND_PENDING or IDEMPOTENCY_CONFLICT",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },
             },
+            429: { description: "Rate limit, SESSION_BUSY or IDEMPOTENCY_CAPACITY" },
             500: {
-              description: "SEND_FAILED (retryable)",
+              description: "SEND_FAILED; delivery may be unknown. Do not retry blindly.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
+              },
+            },
+            504: {
+              description: "SEND_TIMEOUT; delivery may be unknown. Do not retry with a new key.",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },

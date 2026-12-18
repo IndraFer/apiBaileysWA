@@ -58,22 +58,23 @@ export class MessageSendError extends Error {
   }
 }
 
-/** Reject after `ms` without leaking a hanging promise (message may still arrive). */
-export async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+/** Bound the HTTP wait, not the transport. Abort only work that has not started sending. */
+export async function withTimeout<T>(promise: Promise<T>, ms: number, abort: AbortController): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(
-            new MessageSendError("The send operation timed out", {
-              status: 504,
-              code: "SEND_TIMEOUT",
-              hint: "Retry after a short delay. The message may still be delivered on the server side.",
-              retryable: true,
-            }),
-          );
+          const timeout = new MessageSendError("The send operation timed out", {
+            status: 504,
+            code: "SEND_TIMEOUT",
+            hint: "Do not send again blindly. Check delivery, or repeat with the original Idempotency-Key if you provided one.",
+            details: { delivery: "unknown" },
+            retryable: false,
+          });
+          reject(timeout);
+          abort.abort(timeout);
         }, ms);
       }),
     ]);
@@ -193,7 +194,7 @@ async function contentFor(input: UnifiedSendInput): Promise<AnyMessageContent> {
   }
 }
 
-export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendInput) {
+export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendInput, signal?: AbortSignal) {
   const { jid, isGroup } = resolveTarget(input);
 
   const status = connectionManager.getSessionStatus(sessionId);
@@ -210,6 +211,7 @@ export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendIn
 
   if (!isGroup && !jid.endsWith("@lid")) {
     const exists = await session.isOnWhatsApp(jid);
+    signal?.throwIfAborted();
     if (!exists) {
       throw new MessageSendError("The receiver number is not registered on WhatsApp", {
         status: 400,
@@ -221,7 +223,9 @@ export async function sendUnifiedMessage(sessionId: string, input: UnifiedSendIn
     }
   }
 
-  const result = await session.sendMessage(jid, await contentFor(input), {
+  const content = await contentFor(input);
+  signal?.throwIfAborted();
+  const result = await session.sendMessage(jid, content, {
     quoted: input.quoted as WAMessage | undefined,
   });
 

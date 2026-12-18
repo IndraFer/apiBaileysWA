@@ -1525,11 +1525,24 @@ returns a bare status code:
 | 403 | `GROUP_DISABLED` | Group sending is off | Send 1:1, or enable `ALLOW_GROUP_SEND` |
 | 403 | `GROUP_NOT_ALLOWED` | Group not in the allowlist | Add the JID to `ALLOWED_GROUP_JIDS` |
 | 409 | `SESSION_NOT_CONNECTED` | Session exists but is offline | Reconnect via Dashboard → Sessions, then retry |
-| 500 | `SEND_FAILED` | Unexpected send failure | Retry once; if it persists, report the `requestId` |
+| 409 | `SEND_PENDING` | Original keyed request is still settling | Check again with the same key and body after a short delay |
+| 409 | `IDEMPOTENCY_CONFLICT` | This key already belongs to a different body | Use a new key only for a new send |
+| 429 | `SESSION_BUSY` | All send slots for the session are in use | Back off before submitting a new send |
+| 500 / 504 | `SEND_FAILED` / `SEND_TIMEOUT` | The gateway cannot confirm delivery | Do not retry blindly; check the original send |
 
-`retryable` is `true` for `409` and `5xx` only: after reconnecting a session a
-retry is sensible, while a bad `receiver` or missing field will fail again until
-the request changes.
+**Safe retries within one gateway process.** Send an optional
+`Idempotency-Key` header (for example, a UUID) on the original request. Use the
+same API credential, key, and exact JSON body to check its result. The key
+reserves the operation while it runs and replays a completed send result for
+15 minutes. `SEND_PENDING` permits another check with the same key, not a new
+send. The cache is process-local and is lost on restart; it does not guarantee
+exactly-once delivery across instances or after expiry.
+
+An HTTP timeout does not cancel a send already handed to WhatsApp. It returns
+`retryable: false` and `details.delivery: "unknown"`; the gateway keeps the
+session slot occupied until the operation settles. If you did not provide a
+key on the original request, check the conversation or delivery evidence
+before sending again.
 
 **Groups are opt-in.** Send to `...@g.us` only when `ALLOW_GROUP_SEND=true`;
 optionally restrict with `ALLOWED_GROUP_JIDS`. Group blasts are the highest ban

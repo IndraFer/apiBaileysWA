@@ -9,6 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Add dashboard link previews for **WhatsApp API Gateway** and a dedicated Apple touch icon. Configure `DASHBOARD_PUBLIC_ORIGIN` to publish absolute Open Graph and X/Twitter image URLs.
+- Support optional `Idempotency-Key` on unified sends to check in-flight requests and replay recent results in the same gateway process.
+
+### Changed
+
+- Keep unified send slots occupied until the transport settles. Report ambiguous timeouts as non-retryable and skip sending if a deadline expires during preflight.
 
 ### Security
 

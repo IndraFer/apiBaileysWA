@@ -178,6 +178,82 @@ test("clearing a session webhook URL removes both signing secrets while a blank 
   }
 });
 
+test("unified send timeout holds its slot and a matching request replays the actual result", async () => {
+  const session = `send-${randomUUID()}`;
+  const credential = `fixture-${randomUUID()}`;
+  const { promise, resolve } = Promise.withResolvers<{ key: { id: string } }>();
+  const entered = Promise.withResolvers<void>();
+  const old = { ...config.send };
+  config.send.timeoutMs = 30;
+  config.send.maxConcurrent = 1;
+  const lookup = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({ id: credential, label: "fixture", role: "user", sessions: [session] });
+  const status = spyOn(connectionManager, "getSessionStatus").mockReturnValue({ exists: true, connected: true, user: null, qrCode: null });
+  const conn = spyOn(connectionManager, "getSession").mockReturnValue({
+    sendMessage: () => { entered.resolve(); return promise; },
+  } as unknown as ReturnType<typeof connectionManager.getSession>);
+  const key = randomUUID();
+  const send = (idempotencyKey: string, messages = "original") => messageRoutes.request("/", jsonRequest({
+    Authorization: `Bearer ${credential}`, "Content-Type": "application/json", "Idempotency-Key": idempotencyKey,
+  }, { receiver: "12345@lid", messages }));
+  try {
+    const original = send(key);
+    await entered.promise;
+    const timedOut = await original;
+    expect(timedOut.status).toBe(504);
+    expect(await timedOut.json()).toMatchObject({ code: "SEND_TIMEOUT", retryable: false, details: { delivery: "unknown" } });
+    const duplicate = await send(key);
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "SEND_PENDING" });
+    const conflict = await send(key, "different");
+    expect(await conflict.json()).toMatchObject({ code: "IDEMPOTENCY_CONFLICT", retryable: false });
+    expect((await send(randomUUID())).status).toBe(429);
+    expect(conn).toHaveBeenCalledTimes(1);
+    resolve({ key: { id: "settled-send" } });
+    await promise;
+    await new Promise<void>((done) => setImmediate(done));
+    const replay = await send(key);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ data: { messageId: "settled-send" } });
+    expect(conn).toHaveBeenCalledTimes(1);
+  } finally {
+    resolve({ key: { id: "cleanup" } });
+    Object.assign(config.send, old);
+    lookup.mockRestore();
+    status.mockRestore();
+    conn.mockRestore();
+  }
+});
+
+test("a unified send that times out before reaching the socket never sends late", async () => {
+  const session = `preflight-${randomUUID()}`;
+  const token = `fixture-${randomUUID()}`;
+  const preflight = Promise.withResolvers<boolean>();
+  const timeout = config.send.timeoutMs;
+  config.send.timeoutMs = 25;
+  const lookup = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({ id: token, label: "fixture", role: "user", sessions: [session] });
+  const status = spyOn(connectionManager, "getSessionStatus").mockReturnValue({ exists: true, connected: true, user: null, qrCode: null });
+  let delivered = 0;
+  const conn = spyOn(connectionManager, "getSession").mockReturnValue({
+    isOnWhatsApp: () => preflight.promise,
+    sendMessage: async () => { delivered++; return { key: { id: "sent" } }; },
+  } as unknown as ReturnType<typeof connectionManager.getSession>);
+  const send = () => messageRoutes.request("/", jsonRequest({ Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, { receiver: "628123450033", messages: "fixture" }));
+  try {
+    expect((await send()).status).toBe(504);
+    preflight.resolve(true);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(delivered).toBe(0);
+    expect((await send()).status).toBe(200);
+    expect(delivered).toBe(1);
+  } finally {
+    preflight.resolve(false);
+    config.send.timeoutMs = timeout;
+    conn.mockRestore();
+    status.mockRestore();
+    lookup.mockRestore();
+  }
+});
+
 test("unified send ignores from and sends only from the authenticated key's one session", async () => {
   const sessionId = `bound-${randomUUID()}`;
   const token = `fixture-${randomUUID()}`;
