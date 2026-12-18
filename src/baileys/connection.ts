@@ -972,7 +972,7 @@ export class BaileysConnection {
     const includeMedia = this.options.includeMedia ?? config.media.includeBase64;
     if (includeMedia) {
       try {
-        const media = await downloadMediaFromMessages(data.messages, { includeBase64: true });
+        const media = await downloadMediaFromMessages(data.messages);
         if (media) {
           payload.extra = { ...payload.extra, media };
         }

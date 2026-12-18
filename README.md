@@ -839,7 +839,12 @@ old key.
 - **API keys are stored hashed** and resolved with a single Redis `HGET` (or the
   cached file store) plus one legacy `GET`; the auth path no longer runs
   `KEYS`/full scans, and `lastUsedAt` is written at most once per minute per key.
-- Media file downloads resolve inside `media/` with a separator-aware check.
+- **Legacy global media files are no longer served.** `GET /media/file/:id`
+  returns `410` to authenticated callers; upgrading does not delete saved files.
+  Use the scoped `POST /media/:sessionId/download` with the retained message's
+  `remoteJid` and `messageId`. Legacy base64 downloads and webhook attachments
+  use bounded, MAC-checked WhatsApp CDN reads without writing to `media/`.
+  View Once is excluded. The raw media budget is 16 MiB per request or webhook batch.
 - Audit JSONL appends are asynchronous, so disk latency never delays a response.
 
 ## 🔐 Deployment security (TLS & reverse proxy)

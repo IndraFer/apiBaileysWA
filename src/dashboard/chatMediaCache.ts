@@ -23,13 +23,13 @@ const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
 const MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 1_000;
 const MAX_IN_FLIGHT = 2;
-const MAX_ENCRYPTED_BYTES = MAX_MEDIA_BYTES + 26; // CBC padding + 10-byte MAC
 const namePattern = /^[a-f0-9]{64}\.[a-f0-9]{64}\.[a-f0-9]{64}\.bin$/;
 
 type Attachment = NonNullable<ReturnType<typeof getChatAttachment>>;
 type Entry = { name: string; size: number; expiresAt: number };
 const cached = new Map<string, Entry>();
 const pending = new Map<string, { controller: AbortController; result: Promise<Entry> }>();
+let uncachedDownloads = 0;
 let expiryTimer: NodeJS.Timeout | undefined;
 let cacheBytes = 0;
 
@@ -164,7 +164,14 @@ function mediaUrl({ directPath, url }: Attachment["data"]): URL {
   throw unavailable();
 }
 
-async function fetchBytes(attachment: Attachment, key: Buffer, url: URL, signal: AbortSignal) {
+async function fetchBytes(
+  attachment: Attachment,
+  key: Buffer,
+  url: URL,
+  signal: AbortSignal,
+  maxBytes = MAX_MEDIA_BYTES,
+) {
+  const maxEncryptedBytes = maxBytes + 26; // CBC padding + 10-byte MAC
   signal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   const response = await fetch(url, {
     redirect: "error",
@@ -179,14 +186,14 @@ async function fetchBytes(attachment: Attachment, key: Buffer, url: URL, signal:
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
-    if (Number(response.headers.get("content-length")) > MAX_ENCRYPTED_BYTES) {
+    if (Number(response.headers.get("content-length")) > maxEncryptedBytes) {
       throw new ChatMediaError("Media is too large to fetch", 413);
     }
     for (;;) {
       const part = await reader.read();
       if (part.done) break;
       size += part.value.byteLength;
-      if (size > MAX_ENCRYPTED_BYTES) throw new ChatMediaError("Media is too large to fetch", 413);
+      if (size > maxEncryptedBytes) throw new ChatMediaError("Media is too large to fetch", 413);
       chunks.push(part.value);
     }
   } finally {
@@ -202,8 +209,34 @@ async function fetchBytes(attachment: Attachment, key: Buffer, url: URL, signal:
   if (!timingSafeEqual(mac, wire.subarray(-10))) throw unavailable();
   const decipher = createDecipheriv("aes-256-cbc", cipherKey, iv);
   const bytes = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  if (bytes.length > MAX_MEDIA_BYTES) throw new ChatMediaError("Media is too large to fetch", 413);
+  if (bytes.length > maxBytes) throw new ChatMediaError("Media is too large to fetch", 413);
   return bytes;
+}
+
+/** Compatibility downloads use the same CDN and MAC checks without writing a cache file. */
+export async function readChatAttachment(
+  attachment: Attachment,
+  maxBytes: number,
+  signal = AbortSignal.timeout(30_000),
+) {
+  if (pending.size + uncachedDownloads >= MAX_IN_FLIGHT) {
+    throw new ChatMediaError("Media downloads are busy; try again", 503);
+  }
+  uncachedDownloads++;
+  try {
+    return await fetchBytes(
+      attachment,
+      mediaKey(attachment.data.mediaKey),
+      mediaUrl(attachment.data),
+      signal,
+      Math.min(maxBytes, MAX_MEDIA_BYTES),
+    );
+  } catch (err) {
+    if (err instanceof ChatMediaError) throw err;
+    throw new ChatMediaError("Media Unavailable", 502);
+  } finally {
+    uncachedDownloads--;
+  }
 }
 
 export function loadChatMedia(
@@ -224,7 +257,7 @@ export function loadChatMedia(
   const inFlight = pending.get(name);
   if (inFlight && !inFlight.controller.signal.aborted) return inFlight.result;
   if (inFlight) throw new ChatMediaError("Media is being cleared; try again", 409);
-  if (pending.size >= MAX_IN_FLIGHT)
+  if (pending.size + uncachedDownloads >= MAX_IN_FLIGHT)
     throw new ChatMediaError("Media downloads are busy; try again", 503);
 
   const controller = new AbortController();

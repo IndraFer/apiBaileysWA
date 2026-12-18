@@ -6,6 +6,8 @@ import app from "@/app";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
+import mediaRoutes from "@/routes/media";
+import * as apiKeys from "@/services/apiKeys";
 
 const sessionId = `media-test-${randomUUID()}`;
 const jid = "628111222333@s.whatsapp.net";
@@ -166,6 +168,39 @@ async function endChat(headers: HeadersInit, action = "end") {
     body: JSON.stringify({ jid }),
   });
 }
+
+test("legacy media requires the owning session and no longer serves global files", async () => {
+  const { fetchSpy } = await fixture();
+  const env = config.env;
+  config.env = "production";
+  const auth = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({
+    id: "media-fixture-key", label: "fixture", role: "user", sessions: [sessionId],
+  });
+  const exists = spyOn(connectionManager, "hasSession").mockReturnValue(true);
+  const headers = { Authorization: "Bearer fixture-legacy-media-key", "Content-Type": "application/json" };
+  const request = (session: string, messageId: string) => mediaRoutes.request(`/${session}/download`, {
+    method: "POST", headers, body: JSON.stringify({ remoteJid: jid, messageId }),
+  });
+  try {
+    expect((await mediaRoutes.request("/file/image", { headers })).status).toBe(410);
+    expect((await request("other-session", "image")).status).toBe(403);
+    expect(sessionSpy).not.toHaveBeenCalled();
+    expect((await request(sessionId, "once")).status).toBe(400);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const valid = await request(sessionId, "image");
+    expect(valid.status).toBe(200);
+    expect((await valid.json()).data.base64).toBe(plain.toString("base64"));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    fetchSpy.mockImplementationOnce(withPreconnect(async () => new Response("fixture", {
+      headers: { "Content-Length": String(16 * 1024 * 1024 + 27) },
+    })));
+    expect((await request(sessionId, "image")).status).toBe(413);
+  } finally {
+    config.env = env;
+    auth.mockRestore();
+    exists.mockRestore();
+  }
+});
 
 describe("Chat Rooms attachment workflow", () => {
   test("renders media and CTA metadata without fetching bytes; keeps view-once/unknown placeholders", async () => {

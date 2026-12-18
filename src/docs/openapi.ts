@@ -726,9 +726,12 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
       "/media/file/{id}": {
         get: {
           tags: ["Media"],
-          summary: "Retrieve a saved media file",
+          summary: "Retired legacy media endpoint",
+          description: "Use POST /media/{sessionId}/download for a retained message you can access.",
+          deprecated: true,
+          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-          responses: { 200: { description: "Media file" } },
+          responses: { 410: { description: "Legacy media files are no longer served" } },
         },
       },
       "/chats/{sessionId}/conversation/{jid}": {

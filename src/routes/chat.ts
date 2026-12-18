@@ -525,7 +525,7 @@ chatRoutes.post("/:sessionId/download-media", sessionValidator, async (c) => {
       return error(c, "Message not found in store", 404);
     }
 
-    const media = await downloadMediaFromMessages([msg], { includeBase64: true });
+    const media = await downloadMediaFromMessages([msg]);
     return success(c, media);
   } catch (err) {
     return error(c, `Failed to download media: ${(err as Error).message}`);
