@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.3] - 2026-12-18
+
+### Fixed
+
+- Deliver WhatsApp reactions through `messages.reaction` even when Baileys buffers them in a message upsert. Do not treat reactions as incoming messages or trigger automated replies.
+- Show reaction emoji on their original Chat Rooms bubbles instead of creating separate messages.
+
 ## [3.1.2] - 2026-12-18
 
 ### Fixed
