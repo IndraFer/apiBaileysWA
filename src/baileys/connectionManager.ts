@@ -257,6 +257,10 @@ class ConnectionManager {
     return this.connections.has(sessionId);
   }
 
+  getLiveSessionOwner(sessionId: string): string | undefined {
+    return this.connections.get(sessionId)?.getOptions().ownerId;
+  }
+
   /**
    * Get session status.
    */

@@ -2837,7 +2837,9 @@ function streamDashboardEvents(
         .catch(() => stream.abort())
         .finally(() => { pendingWrites--; });
     };
-    const allowed = () => {
+    // User writes notify streams synchronously after persistence. Recheck on
+    // heartbeat as a backstop for edits made outside this process.
+    const refreshPrincipal = () => {
       try {
         const user = currentDashboardPrincipal(initial);
         if (!user || !ROLE_CAPABILITIES[user.role].has(capability)) return false;
@@ -2849,7 +2851,7 @@ function streamDashboardEvents(
     };
     const handler = (ev: DashboardEvent) => {
       if (stream.aborted || !matches(ev)) return;
-      if (!allowed()) return stream.abort();
+      if (Date.now() >= initial.exp * 1000) return stream.abort();
       if (!hasSessionAccess(c, ev.sessionId)) return;
       if (pendingWrites >= MAX_PENDING_STREAM_WRITES) return stream.abort();
       write({
@@ -2860,13 +2862,13 @@ function streamDashboardEvents(
     };
     eventBus.on("baileys-event", handler);
     const heartbeat = setInterval(() => {
-      if (!allowed()) return stream.abort();
+      if (!refreshPrincipal()) return stream.abort();
       if (!pendingWrites) write({ event: "heartbeat", data: new Date().toISOString() });
     }, 30_000);
     const expiry = setTimeout(() => stream.abort(), Math.max(0, initial.exp * 1000 - Date.now()));
     stream.onAbort(closed.resolve);
     const unsubscribe = onDashboardUsersChanged(() => {
-      if (!allowed()) stream.abort();
+      if (!refreshPrincipal()) stream.abort();
     });
     try {
       await closed.promise;

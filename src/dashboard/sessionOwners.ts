@@ -77,9 +77,7 @@ export async function loadSessionOwners(): Promise<void> {
 
 /** Owner id, or "" when unowned. Live options win over the stored map. */
 export function getSessionOwner(sessionId: string): string {
-  const live = connectionManager
-    .listSessions()
-    .find((session) => session.sessionId === sessionId)?.ownerId;
+  const live = connectionManager.getLiveSessionOwner(sessionId);
   if (live) return live;
   return owners.get(sessionId) || "";
 }

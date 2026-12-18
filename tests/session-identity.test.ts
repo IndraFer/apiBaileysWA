@@ -6,6 +6,7 @@ import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
 import eventBus from "@/dashboard/eventBus";
+import { dashboardUserStore } from "@/dashboard/userStore";
 import * as sessionOwners from "@/dashboard/sessionOwners";
 import chatRoutes from "@/routes/chat";
 import messageRoutes from "@/routes/messages";
@@ -483,6 +484,8 @@ test("event snapshots and streams enforce session and capability boundaries", as
     });
     expect(stream.status).toBe(200);
     const reader = stream.body!.getReader();
+    const reads = spyOn(dashboardUserStore, "read");
+    const readsBefore = reads.mock.calls.length;
     try {
       emit(owned, "messages.upsert", { marker: "not-for-chat-stream" });
       emit(other, "presence.update", { marker: "other-session" });
@@ -491,6 +494,7 @@ test("event snapshots and streams enforce session and capability boundaries", as
       expect(first).toContain("visible-presence");
       expect(first).not.toContain("not-for-chat-stream");
       expect(first).not.toContain("other-session");
+      expect(reads.mock.calls.length).toBe(readsBefore);
     } finally {
       await reader.cancel();
     }
