@@ -903,7 +903,7 @@ from moving the store when Redis comes back: sessions written during an outage
 stay where they were written. If the recorded backend is `redis` and Redis is
 unreachable, startup fails instead of falling back to files.
 
-**Existing credentials stay in place on upgrade to Baileys 7.1.0.** The gateway's
+**The update to Baileys 7.2.4 keeps existing credentials in place.** The gateway's
 file adapter uses the same `sessions/md_<id>/` paths and Baileys JSON format.
 It writes records by atomic replacement and can read the previous `.bak` copy
 when the primary is missing or unreadable as JSON. If neither copy is usable,
