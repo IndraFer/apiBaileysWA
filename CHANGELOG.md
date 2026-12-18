@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-18
+
+### Changed
+
+- Group webhook subscriptions by category and show compact switches with event descriptions.
+
+### Fixed
+
+- Use the same session labels in webhook settings, selectors, and delivery logs; show Unnamed Session when only a generated ID is available.
+
 ## [3.1.0] - 2026-12-18
 
 ### Added
