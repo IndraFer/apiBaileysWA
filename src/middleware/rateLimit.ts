@@ -4,6 +4,7 @@
  * Uses LRU cache for efficient in-memory rate limiting.
  * Supports per-IP and per-session rate limits.
  */
+import { isIP } from "node:net";
 import type { Context, Next } from "hono";
 import { LRUCache } from "lru-cache";
 import config from "@/config";
@@ -91,13 +92,10 @@ export function rateLimit(options: RateLimitOptions) {
  */
 export function getClientIp(c: Context): string {
   if (config.trustProxy) {
-    return (
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-      c.req.header("x-real-ip") ||
-      c.req.header("cf-connecting-ip") ||
-      getRemoteAddress(c) ||
-      "unknown"
-    );
+    // The trusted edge must overwrite this header. When it appends to a
+    // chain, use only its rightmost hop, never the client-controlled prefix.
+    const forwarded = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim();
+    if (forwarded && isIP(forwarded)) return forwarded;
   }
   return getRemoteAddress(c) || "unknown";
 }

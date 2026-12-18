@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Resolve dashboard access from the current account. Existing users sign in again; logout revokes that login and a password change revokes all logins for the account. Event streams expire and recheck access.
 - Pin webhook, agent, RAG, and media connections to validated addresses. Webhooks and RAG block private targets by default with opt-in trusted origins. Incoming link previews are opt-in and only fetch public HTML.
 - Validate and stream backup entries into private staging before publishing restored files. Skip any session with a managed connection, including pairing and reconnecting sessions.
+- Serve version-pinned dashboard assets locally with SRI and make CDN exceptions opt-in. Check dashboard browser origins against scheme, host and port; rely on normalized forwarding headers only at a trusted edge.
 
 ## [3.1.4] - 2026-12-18
 

@@ -637,10 +637,8 @@ const config = {
 
   /** CSP origins are configurable: self-hosting is the default, CDNs opt-in. */
   csp: {
-    // CDNs are allowed by default (common practice); CSP_CDN=false locks the
-    // policy down to same-origin only.
-    cdn: CSP_CDN !== "false",
-    docsAssets: DOCS_ASSETS === "local" ? ("local" as const) : ("cdn" as const),
+    cdn: CSP_CDN === "true",
+    docsAssets: DOCS_ASSETS === "cdn" ? ("cdn" as const) : ("local" as const),
     extra: {
       script: splitSources(CSP_EXTRA_SCRIPT_SRC),
       style: splitSources(CSP_EXTRA_STYLE_SRC),

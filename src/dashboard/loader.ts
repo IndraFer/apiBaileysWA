@@ -10,16 +10,21 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isIP } from "node:net";
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import type { Hono } from "hono";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
 import dashboardAuth from "@/dashboard/auth";
 import logger from "@/lib/logger";
+import { parseHttpOrigin } from "@/lib/request";
 import { fileExists, serveFile } from "@/lib/runtime";
 
 const DASHBOARD_UI_DIR = join(process.cwd(), "src", "dashboard-ui");
+const VENDOR_ROOT = join(process.cwd(), "node_modules");
+const VENDOR_FILES = new Map([
+  ["purify.min.js", "dompurify/dist/purify.min.js"],
+  ["chart.umd.js", "chart.js/dist/chart.umd.js"],
+]);
 
 /** Version shown in the login footer; a placeholder keeps the markup static. */
 const APP_VERSION_PLACEHOLDER = "__APP_VERSION__";
@@ -36,29 +41,16 @@ try {
 
 /** Only the operator can choose absolute link-preview URLs, never request headers. */
 function socialUrls(): string {
-  const raw = config.dashboard.publicOrigin;
-  if (!raw) return "";
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return "";
-  }
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) return "";
-
-  // URL canonicalizes IDNs. Allow only a DNS name or an IP literal before
-  // using the serialized origin in quoted HTML attributes.
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (!/^[a-z0-9.-]+$/i.test(host) && !isIP(host)) return "";
-  const dashboard = `${url.origin}/dashboard/`;
+  const origin = parseHttpOrigin(config.dashboard.publicOrigin);
+  if (!origin) return "";
+  const dashboard = `${origin}/dashboard/`;
   const image = `${dashboard}open-graph.png`;
   const alt = "WhatsApp API Gateway: unofficial, self-hosted, built with Hono and TypeScript. Runs on Bun or Node.js.";
   return [
     `<link rel="canonical" href="${dashboard}" />`,
     `<meta property="og:url" content="${dashboard}" />`,
     `<meta property="og:image" content="${image}" />`,
-    ...(url.protocol === "https:" ? [`<meta property="og:image:secure_url" content="${image}" />`] : []),
+    ...(origin.startsWith("https:") ? [`<meta property="og:image:secure_url" content="${image}" />`] : []),
     '<meta property="og:image:type" content="image/png" />',
     '<meta property="og:image:width" content="1200" />',
     '<meta property="og:image:height" content="630" />',
@@ -106,6 +98,13 @@ export function loadDashboard(app: Hono): boolean {
   // Mount dashboard API routes
   app.route("/dashboard/api", dashboardApi);
 
+  app.get("/dashboard/vendor/:file", async (c) => {
+    const file = VENDOR_FILES.get(c.req.param("file"));
+    const physicalPath = file && join(VENDOR_ROOT, file);
+    if (!physicalPath || !(await fileExists(physicalPath))) return c.notFound();
+    return serveFile(physicalPath, MIME_TYPES[".js"]);
+  });
+
   // Serve static files using runtime-agnostic helpers
   app.get("/dashboard/*", async (c) => {
     const rawPath = c.req.path;
@@ -131,7 +130,7 @@ export function loadDashboard(app: Hono): boolean {
     const fullPath = resolve(join(DASHBOARD_UI_DIR, filePath));
 
     // Prevent path traversal attacks
-    if (!fullPath.startsWith(resolve(DASHBOARD_UI_DIR))) {
+    if (!fullPath.startsWith(DASHBOARD_UI_DIR + sep)) {
       return c.json({ success: false, message: "Forbidden" }, 403);
     }
 

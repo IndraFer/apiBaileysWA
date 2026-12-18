@@ -11,12 +11,29 @@ import config from "@/config";
  */
 export function isSecureRequest(c: Context): boolean {
   if (config.trustProxy) {
-    const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim();
-    if (proto) return proto === "https";
+    const proto = c.req.header("x-forwarded-proto")?.split(",").at(-1)?.trim();
+    if (proto === "http" || proto === "https") return proto === "https";
   }
+  return new URL(c.req.url).protocol === "https:";
+}
+
+/** Normalize a configured HTTP(S) origin without accepting paths or HTML metacharacters. */
+export function parseHttpOrigin(raw: string): string | undefined {
   try {
-    return new URL(c.req.url).protocol === "https:";
+    const url = new URL(raw);
+    if (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::\d+)?$/i.test(url.origin) || url.username ||
+        url.password || url.pathname !== "/" || url.search || url.hash) return;
+    return url.origin;
   } catch {
-    return false;
+    return;
   }
+}
+
+export function requestOrigin(c: Context): string {
+  const { host } = new URL(c.req.url);
+  return `${isSecureRequest(c) ? "https" : "http"}://${host}`;
+}
+
+export function dashboardOrigin(c: Context): string {
+  return parseHttpOrigin(config.dashboard.publicOrigin) ?? requestOrigin(c);
 }

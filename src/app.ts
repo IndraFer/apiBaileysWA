@@ -9,7 +9,7 @@ import config from "@/config";
 import { loadDashboard } from "@/dashboard/loader";
 import { generateOpenApiSpec } from "@/docs/openapi";
 import appLogger from "@/lib/logger";
-import { isSecureRequest } from "@/lib/request";
+import { dashboardOrigin, isSecureRequest, parseHttpOrigin, requestOrigin } from "@/lib/request";
 import { error, success } from "@/lib/response";
 import { serveFile } from "@/lib/runtime";
 import { authMiddleware } from "@/middleware/auth";
@@ -33,6 +33,9 @@ const app = new Hono();
 // cross-site credentialed reads.
 const resolveCorsOrigin = (origin: string, c: Context) => {
   if (!origin) return origin; // curl / server-to-server: no CORS needed
+  if (c.req.path === "/dashboard" || c.req.path.startsWith("/dashboard/")) {
+    return origin === dashboardOrigin(c) ? origin : null;
+  }
   const configured = config.corsOrigin;
   if (configured !== "*") {
     return Array.isArray(configured)
@@ -43,12 +46,7 @@ const resolveCorsOrigin = (origin: string, c: Context) => {
         ? origin
         : null;
   }
-  try {
-    const host = c.req.header("host");
-    return host && new URL(origin).host === host ? origin : null;
-  } catch {
-    return null;
-  }
+  return origin === requestOrigin(c) ? origin : null;
 };
 
 const corsMiddleware = cors({ origin: resolveCorsOrigin });
@@ -82,9 +80,8 @@ const CDN_CONNECT = ["https://cdn.jsdelivr.net", "https://unpkg.com"];
 /**
  * Build the CSP from the defaults plus configurable origins.
  *
- * CDNs are allowed by default (pinned assets are common practice); set
- * CSP_CDN=false for a same-origin-only policy. Extra origins can be added per
- * directive, so a specific CDN never requires disabling CSP.
+ * Dashboard assets are served locally. Opt in to CDN origins only when an
+ * integration needs them. Extra origins can be configured per directive.
  */
 function buildCsp(): string {
   const { cdn, extra } = config.csp;
@@ -196,8 +193,10 @@ app.use("*", async (c, next) => {
 if (config.env === "production" && config.trustProxy) {
   app.use("*", async (c, next) => {
     if (c.req.path.startsWith("/dashboard") && !isSecureRequest(c)) {
-      const host = c.req.header("host") ?? "";
-      return c.redirect(`https://${host}${c.req.path}`, 308);
+      const target = parseHttpOrigin(config.dashboard.publicOrigin) ?? dashboardOrigin(c);
+      const url = new URL(c.req.url);
+      if (!parseHttpOrigin(target)) return c.json({ success: false, message: "Invalid dashboard host" }, 400);
+      return c.redirect(`${target.replace(/^http:/, "https:")}${url.pathname}${url.search}`, 308);
     }
     return next();
   });
@@ -211,15 +210,8 @@ app.use("/dashboard/*", async (c, next) => {
   if (c.req.path === "/dashboard/csp-report") return next();
 
   const origin = c.req.header("origin");
-  if (origin) {
-    const host = c.req.header("host") ?? "";
-    try {
-      if (new URL(origin).host !== host) {
-        return c.json({ success: false, message: "Cross-origin dashboard request rejected" }, 403);
-      }
-    } catch {
-      return c.json({ success: false, message: "Invalid Origin header" }, 403);
-    }
+  if (origin !== undefined && origin !== dashboardOrigin(c)) {
+    return c.json({ success: false, message: "Cross-origin dashboard request rejected" }, 403);
   }
   return next();
 });
@@ -310,8 +302,8 @@ const DOCS_HTML_CDN = `<!DOCTYPE html>
 </body>
 </html>`;
 
-// CDN by default (pinned + SRI); set DOCS_ASSETS=local for an offline install.
-const DOCS_HTML = config.csp.docsAssets === "cdn" ? DOCS_HTML_CDN : DOCS_HTML_LOCAL;
+// Avoid generating unusable HTML if an existing deployment kept DOCS_ASSETS=cdn.
+const DOCS_HTML = config.csp.docsAssets === "cdn" && config.csp.cdn ? DOCS_HTML_CDN : DOCS_HTML_LOCAL;
 
 const SWAGGER_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",

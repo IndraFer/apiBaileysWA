@@ -79,9 +79,8 @@ Live updates: a 20s poll plus the existing event stream, both coalesced. A hidde
 tab stops both; returning to the tab refreshes at most once every few seconds, so
 rapid tab switching cannot spam the API.
 
-Charts use Chart.js from jsdelivr, pinned with SRI, like DOMPurify. When
-`CSP_CDN=false` the script is blocked and the page falls back to the numeric
-cards instead of breaking.
+Charts use the locally served Chart.js 4.4.7 bundle with SRI. If that asset is
+unavailable, the numeric cards still work.
 
 ## 🚀 Quick Start
 
@@ -925,29 +924,16 @@ semantics. `MAX_SESSIONS_PER_USER` (default 3) and `MAX_SESSIONS_PER_MANAGER`
 (default 5) cap how many sessions a non-admin may create; admins are unlimited.
 Deleting a user can revoke every session they own (logout + credentials).
 
-**Dashboard markup is sanitized before insertion.** The dashboard never assigns
-`innerHTML`; `UI.setHtml` runs markup through DOMPurify loaded from jsdelivr (pinned
-3.4.17 with SRI) and fails closed to text when the sanitizer is absent. Because
-the asset comes from a CDN, keep `CSP_CDN` enabled (the default); with
-`CSP_CDN=false` the script is blocked and the dashboard renders text only. A
-devDependency on `dompurify` records the pinned version used for the SRI hash.
+**Dashboard markup is sanitized before insertion.** `UI.setHtml` uses
+DOMPurify 3.4.17 and fails closed to text if the sanitizer is unavailable.
+DOMPurify and Chart.js 4.4.7 are installed with the app and served locally with
+SRI. The dashboard uses system fonts when no preferred font is installed.
 
-**CSP and CDNs.** The policy allows common CDNs by default
-(`cdn.jsdelivr.net`, `unpkg.com`, `cdnjs.cloudflare.com`, Google Fonts), because
-pinning a version and loading it from a CDN is normal practice. `CSP_CDN=false`
-locks the policy back to same-origin. Additional origins can be appended per
-directive with `CSP_EXTRA_SCRIPT_SRC`, `CSP_EXTRA_STYLE_SRC`,
-`CSP_EXTRA_FONT_SRC`, `CSP_EXTRA_IMG_SRC` and `CSP_EXTRA_CONNECT_SRC`
-(space-separated), so a specific CDN never requires disabling CSP.
-
-> Honest trade-off: an allowed CDN origin can serve any code the browser will
-> execute. Pin exact versions and add `integrity` (SRI) for third-party scripts —
-> CSP does not replace SRI. The built-in Swagger UI page does this already.
-
-**Swagger UI assets.** `DOCS_ASSETS=cdn` (default) loads a version-pinned
-Swagger UI bundle from jsdelivr with SRI, and `DOCS_ASSETS=local` serves the copy
-from `node_modules/swagger-ui-dist` for offline installs. Both work under the
-same CSP.
+**CSP and CDNs.** By default, scripts are same-origin only. Existing deployments
+with `CSP_CDN=true` still allow the configured CDN list; set it to `false` to
+remove that broad exception. To allow just one origin, configure the matching
+`CSP_EXTRA_*_SRC` directive. Swagger UI uses local assets by default; CDN mode
+requires both `DOCS_ASSETS=cdn` and `CSP_CDN=true`.
 
 **CSP mode.** `CSP_REPORT_ONLY=true` switches the header to
 `Content-Security-Policy-Report-Only`: violations are still posted to
@@ -1950,7 +1936,7 @@ baileys-wa-api/
 | `MEDIA_CLEANUP_INTERVAL_MS`               | `3600000`                        | Media cleanup interval (ms)                                              |
 | `MEDIA_MAX_AGE_HOURS`                     | `24`                             | Max age of media files                                                   |
 | `CORS_ORIGIN`                             | `*`                              | CORS allowed origins                                                     |
-| `TRUST_PROXY`                             | `false`                          | Trust `x-forwarded-for`/`x-real-ip`/`cf-connecting-ip` for client IP. Enable ONLY behind a trusted reverse proxy/LB; when `false` the socket address is used so spoofed headers cannot bypass rate limits |
+| `TRUST_PROXY`                             | `false`                          | Use the last validly formatted IP supplied in `X-Forwarded-For`; enable only when a trusted edge normalizes forwarding headers and the app is not directly exposed |
 | `DASHBOARD_ENABLED`                       | `true`                           | Enable internal UI dashboard                                             |
 | `DASHBOARD_REGISTRATION_ENABLED`          | `false`                          | Allow account creation                                                   |
 | `DASHBOARD_REGISTRATION_REQUIRE_APPROVAL` | `true`                           | Require admin approval before new user can login                         |
@@ -2008,7 +1994,7 @@ baileys-wa-api/
 | Variable | Default | Description |
 |---|---|---|
 | `CSP_REPORT_ONLY` | `false` | `true` = report only; violations are logged and posted to `/dashboard/csp-report` but not blocked |
-| `CSP_CDN` | `true` | Allow the pinned CDN origins; `false` = same-origin only |
+| `CSP_CDN` | `false` | Opt in to the built-in CDN origin exceptions |
 | `DOCS_ASSETS` | `cdn` | Swagger UI assets: `cdn` (pinned + SRI) or `local` (offline) |
 | `CSP_EXTRA_SCRIPT_SRC` | — | Extra origin per directive (`_STYLE_`, `_IMG_`, `_FONT_`, `_CONNECT_`) |
 
@@ -2086,7 +2072,8 @@ file-based state: session auth, session snapshots, `data/ai-memory/`,
 ### CORS & reverse-proxy notes
 
 - **`CORS_ORIGIN=*`** (default) is safe for a token-based public API: CORS only controls which browser origins may *read responses*, it is **not** authentication — requests still need `AUTH_GLOBAL_TOKEN` / API keys. Restrict it (comma-separated origins) when a browser dashboard on another domain must talk to this API, or when you never want other sites to read responses.
-- **`TRUST_PROXY=false`** (default) uses the socket address for rate limiting — spoofed `x-forwarded-for` headers cannot bypass limits. Set `TRUST_PROXY=true` **only** behind a trusted reverse proxy / load balancer (Nginx, Caddy, Cloudflare, AWS ALB) so the real client IP is used.
+- **`TRUST_PROXY=false`** (default) uses the socket IP. If you enable `TRUST_PROXY=true`, expose the app only through a trusted proxy that overwrites `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`. The gateway uses the final IP from `X-Forwarded-For` if it is valid; it no longer accepts `CF-Connecting-IP` or `X-Real-IP` directly.
+- **`DASHBOARD_PUBLIC_ORIGIN`** sets the expected dashboard browser origin and the public preview URL. Use the exact scheme, host, and port. Set it if your proxy rewrites the host on the upstream request.
 
 ---
 
