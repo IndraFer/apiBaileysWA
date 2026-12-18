@@ -79,7 +79,7 @@ Live updates: a 20s poll plus the existing event stream, both coalesced. A hidde
 tab stops both; returning to the tab refreshes at most once every few seconds, so
 rapid tab switching cannot spam the API.
 
-Charts use the locally served Chart.js 4.4.7 bundle with SRI. If that asset is
+Charts use the locally served Chart.js 4.6.3 bundle with SRI. If that asset is
 unavailable, the numeric cards still work.
 
 ## 🚀 Quick Start
@@ -926,7 +926,7 @@ Deleting a user can revoke every session they own (logout + credentials).
 
 **Dashboard markup is sanitized before insertion.** `UI.setHtml` uses
 DOMPurify 3.5.1 and fails closed to text if the sanitizer is unavailable.
-DOMPurify and Chart.js 4.4.7 are installed with the app and served locally with
+DOMPurify and Chart.js 4.6.3 are installed with the app and served locally with
 SRI. The dashboard uses system fonts when no preferred font is installed.
 
 **CSP and CDNs.** By default, scripts are same-origin only. Existing deployments
