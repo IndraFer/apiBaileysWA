@@ -9,6 +9,11 @@
       const toggleText = document.getElementById("auth-toggle-text");
       const subtitle = document.getElementById("auth-subtitle");
       const submitBtn = document.getElementById("auth-submit");
+      const setupInput = document.getElementById("auth-bootstrap-token");
+      let setup = false;
+      let setupDisabled = false;
+      isRegister = false;
+      registrationEnabled = false;
 
       // Check auth status
       const status = await API.request("/auth/status", { method: "GET" });
@@ -20,23 +25,34 @@
         if (status.data.registrationEnabled && status.data.registrationRequireApproval) {
           Toast.info("Registration requires admin approval before first login");
         }
-        if (!status.data.hasUsers) {
-          isRegister = true;
-          subtitle.textContent = "Create your admin account to get started";
-          submitBtn.querySelector("span").textContent = "Create Admin Account";
-        }
+        setup = !status.data.hasUsers && status.data.bootstrapEnabled;
+        setupDisabled = !status.data.hasUsers && !setup;
+        isRegister = setup;
       }
 
-      this.updateToggle(toggleText, subtitle, submitBtn);
-
-      toggleText.addEventListener("click", () => {
-        if (!registrationEnabled && !isRegister) return;
-        isRegister = !isRegister;
+      const updateForm = () => {
         this.updateToggle(toggleText, subtitle, submitBtn);
-      });
+        if (setup) {
+          subtitle.textContent = "Create your admin account using the server setup token";
+          submitBtn.querySelector("span").textContent = "Create Admin Account";
+        } else if (setupDisabled) {
+          subtitle.textContent = "Ask your server operator to enable dashboard setup";
+        }
+        setupInput.closest(".form-group").hidden = !setup;
+        setupInput.required = Boolean(setup);
+        submitBtn.disabled = setupDisabled;
+      };
+      updateForm();
 
-      form.addEventListener("submit", async (e) => {
+      toggleText.onclick = () => {
+        if (!registrationEnabled) return;
+        isRegister = !isRegister;
+        updateForm();
+      };
+
+      form.onsubmit = async (e) => {
         e.preventDefault();
+        if (setupDisabled) return;
         const username = document.getElementById("auth-username").value.trim();
         const password = document.getElementById("auth-password").value;
 
@@ -48,15 +64,16 @@
         const endpoint = isRegister ? "/auth/register" : "/auth/login";
         const result = await API.request(endpoint, {
           method: "POST",
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ username, password, ...(setup && { bootstrapToken: setupInput.value }) }),
         });
 
         if (result.success) {
+          setupInput.value = "";
+          setup = false;
           if (!result.data?.token) {
             Toast.info(result.message || "Registration submitted. Please wait for admin approval.");
             isRegister = false;
-            this.updateToggle(toggleText, subtitle, submitBtn);
-            submitBtn.disabled = false;
+            updateForm();
             return;
           }
 
@@ -68,9 +85,8 @@
           Toast.error(result.message || "Authentication failed");
         }
 
-        submitBtn.disabled = false;
-        this.updateToggle(null, null, submitBtn);
-      });
+        updateForm();
+      };
     },
 
     updateToggle(toggleText, subtitle, submitBtn) {

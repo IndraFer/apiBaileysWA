@@ -1081,10 +1081,17 @@ CSP_REPORT_ONLY=false
 
 ### Initial Setup
 
-1. Open `http://localhost:3000/dashboard/` in your browser.
-2. If `data/dashboard-users.json` is empty, you will be prompted to create the very first **Admin Account**.
-3. Create your account with a secure password (hashed via `bcryptjs`).
-4. Once created, recommended to set `DASHBOARD_REGISTRATION_ENABLED=false` in `.env` to prevent public sign-ups.
+1. On a fresh install, generate a temporary `DASHBOARD_BOOTSTRAP_TOKEN` with
+   `openssl rand -hex 32`, set it in `.env`, and start the gateway.
+2. Open `/dashboard/` over localhost or trusted HTTPS. Enter your admin
+   credentials and the **Setup Token**. It is accepted only while
+   `data/dashboard-users.json` does not exist.
+3. Remove `DASHBOARD_BOOTSTRAP_TOKEN` from the environment after setup and
+   reload the gateway configuration. Keep `DASHBOARD_REGISTRATION_ENABLED=false`
+   unless you want additional users to sign up.
+
+An unreadable or malformed user file blocks setup; restore it from a trusted
+backup. Do not remove a damaged user file to make the setup prompt appear.
 
 ### Role & Access Model
 
@@ -1139,7 +1146,7 @@ CSP_REPORT_ONLY=false
 
 - `DASHBOARD_REGISTRATION_ENABLED=false`: registration form is disabled for additional users.
 - `DASHBOARD_REGISTRATION_REQUIRE_APPROVAL=true`: newly registered users remain pending until approved by admin.
-- The first bootstrap admin (when user file is empty) is created immediately.
+- The first admin needs the setup token and does not require later approval.
 
 ### Features
 

@@ -2,22 +2,19 @@
  * Dashboard Auth — file-based user management with hashed passwords and JWT sessions.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { type Context, Hono, type Next } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { sign, verify } from "hono/jwt";
 import { getSavedSessionsWithMetadata, updateSessionMetadata } from "@/baileys/authState";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
+import { type DashboardUser, dashboardUserStore, UserStoreUnavailable } from "@/dashboard/userStore";
 import logger from "@/lib/logger";
 import { isSecureRequest } from "@/lib/request";
 import { hashPassword, verifyPassword } from "@/lib/runtime";
 import { authRateLimit, getClientIp } from "@/middleware/rateLimit";
 import { lockRemainingMs, recordLoginFailure, resetLoginFailures } from "@/services/loginGuard";
-
-const DATA_DIR = join(process.cwd(), "data");
-const USERS_FILE = join(DATA_DIR, "dashboard-users.json");
 
 /** HttpOnly session cookie: the token never touches localStorage. */
 const SESSION_COOKIE = "wa_dashboard_session";
@@ -50,18 +47,6 @@ function jwtMisconfiguredResponse(c: Context) {
   );
 }
 
-interface DashboardUser {
-  id: string;
-  username: string;
-  passwordHash: string;
-  role: "admin" | "manager" | "assistant";
-  status?: "active" | "pending";
-  assignedSessions?: string[];
-  /** Manager-only: true grants every session; false uses assignedSessions. */
-  allSessions?: boolean;
-  createdAt: string;
-}
-
 function getPasswordMinLength(): number {
   return config.dashboard.passwordMinLength;
 }
@@ -78,39 +63,21 @@ function normalizeAssignedSessions(value: unknown): string[] {
     .filter((entry, index, array) => array.indexOf(entry) === index);
 }
 
-function ensureDataDir() {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
-}
-
-function loadUsers(): DashboardUser[] {
-  ensureDataDir();
-  if (!existsSync(USERS_FILE)) return [];
-  try {
-    const raw = JSON.parse(readFileSync(USERS_FILE, "utf-8")) as Array<Record<string, unknown>>;
-    return raw.map((u) => ({
-      id: String(u.id || ""),
-      username: String(u.username || ""),
-      passwordHash: String(u.passwordHash || ""),
-      role: u.role === "admin" ? "admin" : u.role === "manager" ? "manager" : "assistant",
-      status: u.status === "pending" ? "pending" : "active",
-      assignedSessions: normalizeAssignedSessions(u.assignedSessions),
-      allSessions: u.allSessions === true,
-      createdAt: String(u.createdAt || new Date().toISOString()),
-    }));
-  } catch {
-    return [];
-  }
-}
-
-function saveUsers(users: DashboardUser[]) {
-  ensureDataDir();
-  writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
-}
+const loadUsers = () => dashboardUserStore.read();
+const saveUsers = (users: DashboardUser[]) => dashboardUserStore.write(users);
 
 function generateId(): string {
-  return `usr_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  return `usr_${randomUUID()}`;
+}
+
+function bootstrapAvailable() {
+  return config.dashboard.bootstrapToken.length >= 32;
+}
+
+function validBootstrapToken(token: unknown): boolean {
+  if (!bootstrapAvailable() || typeof token !== "string" || token.length > 512) return false;
+  const hash = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(hash(token), hash(config.dashboard.bootstrapToken));
 }
 
 export function hasUsers(): boolean {
@@ -177,6 +144,15 @@ type DashboardUserPayload = {
 };
 
 const dashboardAuth = new Hono<DashboardEnv>();
+
+dashboardAuth.onError((err, c) => {
+  if (err instanceof UserStoreUnavailable) {
+    logger.error("[Dashboard] User store unavailable; inspect the server data before retrying");
+    return c.json({ success: false, message: err.message }, 503);
+  }
+  logger.error("[Dashboard] Authentication request failed: %s", err.message);
+  return c.json({ success: false, message: "Authentication request failed" }, 500);
+});
 
 /**
  * POST /dashboard/api/auth/login
@@ -270,17 +246,17 @@ dashboardAuth.post("/login", authRateLimit, async (c) => {
 dashboardAuth.post("/register", authRateLimit, async (c) => {
   if (config.dashboard.jwtMisconfigured) return jwtMisconfiguredResponse(c);
 
-  const users = loadUsers();
-
-  // If users exist and registration is disabled
-  if (users.length > 0 && !config.dashboard.registrationEnabled) {
+  const initial = loadUsers();
+  const bootstrap = initial.length === 0;
+  const body = await c.req.json().catch(() => null);
+  const { username, password, bootstrapToken } = body ?? {};
+  if (bootstrap && !validBootstrapToken(bootstrapToken)) {
+    return c.json({ success: false, message: "A valid dashboard setup token is required" }, 403);
+  }
+  if (!bootstrap && !config.dashboard.registrationEnabled) {
     return c.json({ success: false, message: "Registration is disabled" }, 403);
   }
-
-  const body = await c.req.json();
-  const { username, password } = body;
-
-  if (!username || !password) {
+  if (typeof username !== "string" || typeof password !== "string" || !username || !password) {
     return c.json({ success: false, message: "Username and password required" }, 400);
   }
 
@@ -305,13 +281,16 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
     );
   }
 
-  if (users.find((u) => u.username === normalizedUsername)) {
+  const passwordHash = await hashPassword(password);
+  const users = loadUsers();
+  if (bootstrap !== (users.length === 0)) {
+    return c.json({ success: false, message: "Dashboard setup state changed. Reload and try again." }, 409);
+  }
+  if (users.some((u) => u.username === normalizedUsername)) {
     return c.json({ success: false, message: "Username already exists" }, 409);
   }
-
-  const passwordHash = await hashPassword(password);
-  const role: DashboardUser["role"] = users.length === 0 ? "admin" : "assistant";
-  const shouldRequireApproval = users.length > 0 && config.dashboard.registrationRequireApproval;
+  const role: DashboardUser["role"] = bootstrap ? "admin" : "assistant";
+  const shouldRequireApproval = !bootstrap && config.dashboard.registrationRequireApproval;
   const status: "active" | "pending" = shouldRequireApproval ? "pending" : "active";
 
   const newUser: DashboardUser = {
@@ -325,8 +304,9 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
     createdAt: new Date().toISOString(),
   };
 
-  users.push(newUser);
-  saveUsers(users);
+  if (!dashboardUserStore.write([...users, newUser], bootstrap)) {
+    return c.json({ success: false, message: "Dashboard setup is already complete" }, 409);
+  }
 
   logger.info("[Dashboard] New user registered: %s (role: %s)", username, role);
 
@@ -420,7 +400,8 @@ dashboardAuth.get("/status", (c) => {
     success: true,
     data: {
       hasUsers: users.length > 0,
-      registrationEnabled: config.dashboard.registrationEnabled || users.length === 0,
+      registrationEnabled: users.length > 0 && config.dashboard.registrationEnabled,
+      bootstrapEnabled: users.length === 0 && bootstrapAvailable(),
       registrationRequireApproval: config.dashboard.registrationRequireApproval,
       passwordMinLength: getPasswordMinLength(),
     },
@@ -478,13 +459,20 @@ dashboardAuth.put("/password", dashboardAuthMiddleware, async (c) => {
   const userIndex = users.findIndex((u) => u.id === userPayload.sub);
   if (userIndex === -1) return c.json({ success: false, message: "User not found" }, 404);
 
-  const valid = await verifyPassword(currentPassword, users[userIndex].passwordHash);
+  const previousHash = users[userIndex].passwordHash;
+  const valid = await verifyPassword(currentPassword, previousHash);
   if (!valid) {
     return c.json({ success: false, message: "Incorrect current password" }, 401);
   }
 
-  users[userIndex].passwordHash = await hashPassword(newPassword);
-  saveUsers(users);
+  const updatedHash = await hashPassword(newPassword);
+  const latest = loadUsers();
+  const user = latest.find((u) => u.id === userPayload.sub);
+  if (!user || user.passwordHash !== previousHash || getUserStatus(user) !== "active") {
+    return c.json({ success: false, message: "Account changed. Sign in again." }, 409);
+  }
+  user.passwordHash = updatedHash;
+  saveUsers(latest);
 
   return c.json({ success: true, message: "Password updated successfully" });
 });
@@ -529,7 +517,12 @@ dashboardAuth.post("/users", dashboardAuthMiddleware, async (c) => {
     );
   }
 
+  const passwordHash = await hashPassword(password);
   const users = loadUsers();
+  const actor = users.find((u) => u.id === userPayload.sub);
+  if (!actor || actor.role !== "admin" || getUserStatus(actor) !== "active") {
+    return c.json({ success: false, message: "Forbidden: Admin only" }, 403);
+  }
   if (users.some((u) => u.username === username)) {
     return c.json({ success: false, message: "Username already exists" }, 409);
   }
@@ -537,7 +530,7 @@ dashboardAuth.post("/users", dashboardAuthMiddleware, async (c) => {
   const newUser: DashboardUser = {
     id: generateId(),
     username,
-    passwordHash: await hashPassword(password),
+    passwordHash,
     role,
     status: "active",
     assignedSessions: [],

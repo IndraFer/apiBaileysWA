@@ -96,10 +96,12 @@ if (config.env === "development") {
 }
 
 if (config.dashboard.enabled) {
-  if (!hasUsers()) {
-    logger.warn(
-      "⚠️  Dashboard setup is not initialized yet. The first registered account will become system admin.",
-    );
+  try {
+    if (!hasUsers()) {
+      logger.warn("Dashboard setup is not initialized. Configure DASHBOARD_BOOTSTRAP_TOKEN to create the first admin.");
+    }
+  } catch {
+    logger.error("Dashboard user store unavailable. Restore it from a trusted backup; bootstrap is blocked.");
   }
 
   if (config.dashboard.registrationEnabled && !config.dashboard.registrationRequireApproval) {
