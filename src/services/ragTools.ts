@@ -10,8 +10,7 @@
  */
 import type { RagEndpointConfig, RagEndpointParam } from "@/baileys/types";
 import config from "@/config";
-import { validateOutboundUrl } from "@/lib/urlGuard";
-import { errorToString } from "@/utils/validation";
+import { OutboundTargetError, readPinnedBody, requestPinned } from "@/lib/pinnedHttp";
 
 /** Per-endpoint credentials, stored encrypted in the session metadata. */
 export interface ToolCredential {
@@ -156,7 +155,9 @@ export async function executeTool(
       }
       const location = param.in ?? (endpoint.method === "GET" ? "query" : "body");
       if (location === "path") {
-        pathValues[param.name] = encodeURIComponent(String(value));
+        const segment = String(value);
+        if (segment === "." || segment === "..") return { ok: false, content: "Tool error: invalid path parameter" };
+        pathValues[param.name] = encodeURIComponent(segment);
       } else if (location === "query") {
         query[param.name] = String(value);
       } else {
@@ -172,6 +173,9 @@ export async function executeTool(
   let target: URL;
   try {
     target = new URL(urlWithPath);
+    if (target.origin !== new URL(endpoint.url).origin) {
+      return { ok: false, content: "Tool error: parameters cannot change the destination" };
+    }
   } catch {
     return { ok: false, content: "Tool error: endpoint URL is invalid" };
   }
@@ -179,34 +183,33 @@ export async function executeTool(
     target.searchParams.set(key, value);
   }
 
-  const url = target.toString();
-  const invalid = validateOutboundUrl(url, { blockInternal: config.ai.toolBlockInternal });
-  if (invalid) return { ok: false, content: `Tool error: ${invalid}` };
-
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...(credential?.headers ?? {}),
   };
-  const init: RequestInit = {
-    method: endpoint.method,
-    headers,
-    signal: AbortSignal.timeout(endpoint.timeoutMs ?? config.ai.toolTimeoutMs),
-  };
-  if (endpoint.method !== "GET" && Object.keys(body).length > 0) {
-    headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-
   try {
-    const response = await fetch(url, init);
-    const raw = await response.text();
-    const limit = endpoint.maxResponseChars ?? config.ai.toolMaxResponseChars;
-    const text = raw.length > limit ? `${raw.slice(0, limit)}…[truncated]` : raw;
-    if (!response.ok) {
-      return { ok: false, content: `Tool error: HTTP ${response.status} ${text}` };
+    const json = endpoint.method !== "GET" && Object.keys(body).length > 0 ? JSON.stringify(body) : undefined;
+    if (json !== undefined) headers["Content-Type"] = "application/json";
+    const response = await requestPinned(target.href, {
+      blockInternal: config.ai.toolBlockInternal,
+      internalOrigins: config.ai.toolInternalOrigins,
+      method: endpoint.method,
+      headers,
+      body: json,
+      signal: AbortSignal.timeout(endpoint.timeoutMs ?? config.ai.toolTimeoutMs),
+    });
+    const status = response.statusCode ?? 0;
+    if (status >= 300 && status < 400) {
+      response.destroy();
+      return { ok: false, content: "Tool error: redirect not followed" };
     }
+    const limit = Math.max(1, Math.min(16_000, endpoint.maxResponseChars ?? config.ai.toolMaxResponseChars));
+    const raw = (await readPinnedBody(response, limit * 4 + 1, true)).toString("utf8");
+    const text = raw.length > limit ? `${raw.slice(0, limit)}…[truncated]` : raw;
+    if (status < 200 || status >= 300) return { ok: false, content: `Tool error: HTTP ${status} ${text}` };
     return { ok: true, content: text };
   } catch (error) {
-    return { ok: false, content: `Tool error: ${errorToString(error)}` };
+    const reason = error instanceof OutboundTargetError ? error.message : "Endpoint unavailable";
+    return { ok: false, content: `Tool error: ${reason}` };
   }
 }

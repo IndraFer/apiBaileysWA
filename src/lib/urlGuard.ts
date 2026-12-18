@@ -9,7 +9,7 @@
 import { isIP } from "node:net";
 
 const PRIVATE_HOST_PATTERNS = [
-  /^localhost$/i,
+  /(^|\.)localhost\.?$/i,
   /^127\./,
   /^0\.0\.0\.0$/,
   /^10\./,
@@ -29,8 +29,6 @@ export function isPrivateHost(hostname: string): boolean {
   if (isIP(host) !== 0) return isPrivateAddress(host);
   if (PRIVATE_HOST_PATTERNS.some((pattern) => pattern.test(host))) return true;
   if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
-  if (host === "::1" || host.startsWith("fc") || host.startsWith("fd")) return true;
-  if (host.startsWith("fe80")) return true;
   return false;
 }
 
@@ -52,7 +50,7 @@ export function validateOutboundUrl(
     return `Unsupported protocol: ${parsed.protocol}`;
   }
   if (options.blockInternal && isPrivateHost(parsed.hostname)) {
-    return "Target host is internal/private (blocked by AI_TOOL_BLOCK_INTERNAL)";
+    return "Blocked internal/private target host";
   }
   return null;
 }
@@ -66,23 +64,24 @@ export function isPrivateAddress(address: string): boolean {
   const addr = address.toLowerCase().replace(/^\[|\]$/g, "");
 
   if (isIP(addr) === 4) {
-    const [a, b] = addr.split(".").map(Number);
+    const [a, b, c] = addr.split(".").map(Number);
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && (b === 0 || b === 168)) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 192 && (b === 0 || b === 168 || (b === 88 && c === 99))) return true;
+    if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
     if (a >= 224) return true; // multicast + reserved + broadcast
     return false;
   }
 
   if (isIP(addr) === 6) {
-    if (addr === "::" || addr === "::1") return true;
-    const mapped = addr.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateAddress(mapped[1]);
-    // Hex form of an IPv4-mapped address, e.g. ::ffff:7f00:1.
-    const mappedHex = addr.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    // WHATWG canonicalization makes both compressed and expanded mapped
+    // addresses follow the IPv4 policy. Zone-qualified addresses are local.
+    if (addr.includes("%")) return true;
+    const normalized = new URL(`http://[${addr}]`).hostname.slice(1, -1);
+    const mappedHex = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
     if (mappedHex) {
       const high = Number.parseInt(mappedHex[1], 16);
       const low = Number.parseInt(mappedHex[2], 16);
@@ -90,10 +89,12 @@ export function isPrivateAddress(address: string): boolean {
         `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`,
       );
     }
-    if (addr.startsWith("fc") || addr.startsWith("fd")) return true; // fc00::/7
-    if (/^fe[89ab]/.test(addr)) return true; // fe80::/10
-    if (addr.startsWith("ff")) return true; // multicast
-    return false;
+    const [first, second] = normalized.split(":").map((part) => Number.parseInt(part, 16));
+    // Default to currently allocated global unicast space. Exclude special
+    // purpose/transition ranges and documentation addresses inside it.
+    return (first & 0xe000) !== 0x2000 || first === 0x2002 ||
+      (first === 0x2001 && (normalized.startsWith("2001::") || second < 0x200 || second === 0xdb8)) ||
+      (first & 0xfff0) === 0x3ff0;
   }
 
   return false;

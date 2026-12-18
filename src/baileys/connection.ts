@@ -1,6 +1,4 @@
 import { createHash, createHmac } from "node:crypto";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import { gzipSync } from "node:zlib";
 import makeWASocket, {
   type AnyMessageContent,
@@ -41,7 +39,7 @@ import type { SessionMetadata, SessionOptions, WebhookPayload } from "@/baileys/
 import config from "@/config";
 import eventBus from "@/dashboard/eventBus";
 import logger, { baileysLogger, deepSanitizeObject } from "@/lib/logger";
-import { isPrivateAddress } from "@/lib/urlGuard";
+import { OutboundTargetError, requestPinned, resolveHttpTarget, validateHttpTarget } from "@/lib/pinnedHttp";
 import { activeWebhookSecrets } from "@/lib/webhookSecrets";
 import { generateAgentReply, type ResolvedAiConfig, resolveAiConfig } from "@/services/aiAgent";
 import { type HistoryEntry, selectHistory } from "@/services/aiHistory";
@@ -222,80 +220,44 @@ function parseRetryAfter(header: string | null): number | undefined {
   return undefined;
 }
 
-/**
- * Validate an outbound webhook target before fetching it (SSRF guard).
- * - Non-http(s) schemes are always rejected (file:, ftp:, gopher:, ...).
- * - Internal/private-network targets (localhost, RFC1918, link-local, cloud
- *   metadata 169.254.169.254) are rejected only when WEBHOOK_BLOCK_INTERNAL
- *   is enabled — default allows them so local receivers keep working.
- * Returns an error message when the URL must be rejected, else null.
- */
+/** Fast, no-I/O check before a webhook enters the queue. */
 export function validateWebhookTarget(webhookUrl: string): string | null {
-  let url: URL;
   try {
-    url = new URL(webhookUrl);
-  } catch {
-    return "Invalid webhook URL";
+    validateHttpTarget(webhookUrl, config.webhook);
+    return null;
+  } catch (err) {
+    return errorToString(err);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return `Unsupported webhook URL scheme: ${url.protocol}`;
-  }
-  if (!config.webhook.blockInternal) return null;
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (isIP(host) !== 0 && isPrivateAddress(host)) {
-    return `Blocked internal/private webhook target: ${host}`;
-  }
-  const isInternal =
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.startsWith("169.254.") ||
-    host.startsWith("0.") ||
-    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) ||
-    host.endsWith(".internal") ||
-    host.endsWith(".local") ||
-    host === "metadata.google.internal";
-  return isInternal ? `Blocked internal/private webhook target: ${host}` : null;
 }
 
-/**
- * DNS-aware variant of validateWebhookTarget: resolves the hostname and
- * rejects if ANY answer is private. Textual checks alone miss a public name
- * that points at 127.0.0.1 or a DNS-rebinding answer. Fails closed on lookup
- * errors when internal blocking is enabled.
- *
- * Residual TOCTOU: fetch resolves again after this check. Stage 2 should pin
- * the validated address (egress proxy or a custom dispatcher).
- */
+/** Check DNS for diagnostics. Actual deliveries resolve and dial in one operation. */
 export async function resolveWebhookTarget(webhookUrl: string): Promise<string | null> {
-  const baseError = validateWebhookTarget(webhookUrl);
-  if (baseError) return baseError;
-  if (!config.webhook.blockInternal) return null;
-
-  let host: string;
   try {
-    host = new URL(webhookUrl).hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  } catch {
-    return "Invalid webhook URL";
+    await resolveHttpTarget(webhookUrl, config.webhook, AbortSignal.timeout(5_000));
+    return null;
+  } catch (err) {
+    return errorToString(err);
   }
+}
 
-  try {
-    if (isIP(host) !== 0) {
-      return isPrivateAddress(host) ? `Blocked internal/private webhook target: ${host}` : null;
-    }
-    const addresses = await lookup(host, { all: true, verbatim: true });
-    if (addresses.length === 0) return `Webhook target did not resolve: ${host}`;
-    if (addresses.some((entry) => isPrivateAddress(entry.address))) {
-      return `Blocked webhook target: ${host} resolves to a private address`;
-    }
-  } catch {
-    return `Webhook target could not be resolved: ${host}`;
-  }
-
-  return null;
+async function postWebhook(
+  url: string,
+  headers: Record<string, string>,
+  body: string | ArrayBuffer,
+  timeoutMs: number,
+) {
+  const response = await requestPinned(url, {
+    blockInternal: config.webhook.blockInternal,
+    internalOrigins: config.webhook.internalOrigins,
+    method: "POST",
+    headers,
+    body: typeof body === "string" ? body : new Uint8Array(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const status = response.statusCode ?? 0;
+  const retryAfter = response.headers["retry-after"] ?? null;
+  response.destroy(); // Webhooks acknowledge in headers; do not buffer response bodies.
+  return { status, retryAfter, ok: status >= 200 && status < 300 };
 }
 
 /** Per-session sliding window for the built-in AI send tool. */
@@ -2738,24 +2700,7 @@ export class BaileysConnection {
             );
           }
 
-          // Defense in depth: the queue callback is a new scope, so re-check
-          // the target here before the request is made.
-          const targetCheck = await resolveWebhookTarget(webhookUrl);
-          if (targetCheck) {
-            lastFailureReason = targetCheck;
-            nonRetryable = true;
-            logger.warn("[%s] Webhook target rejected: %s", this.sessionId, targetCheck);
-            break;
-          }
-
-          // pi-lens-ignore: ts-ssrf -- validated above by validateWebhookTarget()
-          const response = await fetch(webhookUrl, {
-            method: "POST",
-            headers,
-            body,
-            redirect: "manual",
-            signal: AbortSignal.timeout(30000), // 30s timeout per attempt
-          });
+          const response = await postWebhook(webhookUrl, headers, body, 30_000);
 
           if (response.status >= 300 && response.status < 400) {
             lastFailureReason = `HTTP ${response.status} redirect not followed`;
@@ -2815,7 +2760,7 @@ export class BaileysConnection {
             // Respect Retry-After when present (429 / 503) instead of the
             // fixed backoff — the server tells us exactly when to retry.
             const retryAfterMs = retryHttp429
-              ? parseRetryAfter(response.headers.get("retry-after"))
+              ? parseRetryAfter(response.retryAfter)
               : undefined;
             if (retryAfterMs !== undefined) {
               currentDelay = retryAfterMs;
@@ -2829,6 +2774,7 @@ export class BaileysConnection {
             }
           }
         } catch (error) {
+          if (error instanceof OutboundTargetError) nonRetryable = true;
           const reason = errorToString(error);
           addWebhookLog({
             sessionId: this.sessionId,
@@ -2988,8 +2934,7 @@ export async function deliverWebhookOnce(
   secondarySecret?: string,
   signingOnly = false,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
-  // SSRF guard: validate the target before fetching (DNS-aware).
-  const invalid = await resolveWebhookTarget(webhookUrl);
+  const invalid = validateWebhookTarget(webhookUrl);
   if (invalid) {
     return { ok: false, status: 0, error: invalid };
   }
@@ -3007,19 +2952,7 @@ export async function deliverWebhookOnce(
     // Per-receiver-URL throttle (token bucket). Fails open after the cap.
     await webhookRateLimiter.waitForSlot(webhookUrl);
 
-    // Re-check immediately before the request (defense in depth).
-    const targetCheck = await resolveWebhookTarget(webhookUrl);
-    if (targetCheck) return { ok: false, status: 0, error: targetCheck };
-
-    // pi-lens-ignore: ts-ssrf -- validated above by validateWebhookTarget()
-    const response = await fetch(webhookUrl, {
-      method: "POST",
-      headers,
-      body,
-      // Receivers must not redirect; following one would bypass the URL check.
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = await postWebhook(webhookUrl, headers, body, timeoutMs);
     if (response.status >= 300 && response.status < 400) {
       return { ok: false, status: response.status, error: "Redirect not followed" };
     }

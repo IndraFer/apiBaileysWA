@@ -6,9 +6,8 @@
  * capped and only title/description fields are extracted. The result is
  * untrusted text and must be placed in the user/data portion of the prompt.
  */
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
-import { isPrivateAddress, validateOutboundUrl } from "@/lib/urlGuard";
+import config from "@/config";
+import { readPinnedBody, requestPinned } from "@/lib/pinnedHttp";
 
 const URL_PATTERN = /https?:\/\/[^\s<>"')]+/gi;
 const MAX_URLS = 2;
@@ -34,19 +33,6 @@ export function extractUrls(texts: string[]): string[] {
     }
   }
   return found;
-}
-
-async function hostIsSafe(url: URL): Promise<boolean> {
-  const invalid = validateOutboundUrl(url.toString(), { blockInternal: true });
-  if (invalid) return false;
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host)) return !isPrivateAddress(host);
-  try {
-    const answers = await lookup(host, { all: true, verbatim: true });
-    return answers.length > 0 && answers.every((entry) => !isPrivateAddress(entry.address));
-  } catch {
-    return false;
-  }
 }
 
 function decode(value: string): string {
@@ -80,36 +66,20 @@ function parsePreview(url: string, html: string): Preview {
   };
 }
 
-async function readLimitedText(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-  const decoder = new TextDecoder();
-  let total = 0;
-  let text = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BYTES) return text.slice(0, MAX_BYTES);
-    text += decoder.decode(value, { stream: true });
-  }
-  return text.slice(0, MAX_BYTES);
-}
-
-async function fetchPreview(url: URL): Promise<Preview | null> {
-  if (!(await hostIsSafe(url))) return null;
+async function fetchPreview(url: URL, signal: AbortSignal): Promise<Preview | null> {
   try {
-    const response = await fetch(url, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+    const response = await requestPinned(url.href, {
+      blockInternal: true,
+      signal,
       headers: { Accept: "text/html,application/xhtml+xml" },
     });
-    if (!response.ok || (response.status >= 300 && response.status < 400)) return null;
-    if (!/text\/html|application\/xhtml\+xml/i.test(response.headers.get("content-type") || "")) {
+    const status = response.statusCode ?? 0;
+    if (status < 200 || status >= 300 || !/text\/html|application\/xhtml\+xml/i.test(response.headers["content-type"] || "")) {
+      response.destroy();
       return null;
     }
-    const raw = await readLimitedText(response);
-    return parsePreview(url.toString(), raw);
+    const raw = await readPinnedBody(response, MAX_BYTES, true);
+    return parsePreview(url.toString(), raw.toString("utf8"));
   } catch {
     return null;
   }
@@ -117,9 +87,11 @@ async function fetchPreview(url: URL): Promise<Preview | null> {
 
 /** Return a compact, untrusted link-context block for the current turn. */
 export async function collectLinkContext(texts: string[], now = Date.now()): Promise<string> {
+  if (!config.ai.linkPreviewsEnabled) return "";
   const urls = extractUrls(texts);
   if (urls.length === 0) return "";
 
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
   const rows: string[] = [];
   for (const raw of urls) {
     let parsed: URL;
@@ -134,7 +106,8 @@ export async function collectLinkContext(texts: string[], now = Date.now()): Pro
     if (cached && now - cached.at < CACHE_TTL_MS) {
       preview = cached.preview;
     } else {
-      preview = await fetchPreview(parsed);
+      if (signal.aborted) break;
+      preview = await fetchPreview(parsed, signal);
       cache.set(parsed.toString(), { at: now, preview });
       if (cache.size > 100) cache.delete(cache.keys().next().value ?? "");
     }

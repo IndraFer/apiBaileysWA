@@ -124,7 +124,7 @@ describe("webhook delivery guard", () => {
       expect(await resolveWebhookTarget("http://127.0.0.1/x")).toContain("Blocked");
       expect(await resolveWebhookTarget("http://10.1.2.3/x")).toContain("Blocked");
       expect(await resolveWebhookTarget("http://[::1]/x")).toContain("Blocked");
-      expect(await resolveWebhookTarget("file:///etc/passwd")).toContain("scheme");
+      expect(await resolveWebhookTarget("file:///fixture.txt")).toContain("protocol");
     } finally {
       config.webhook.blockInternal = previous;
     }
@@ -164,27 +164,34 @@ describe("webhook delivery guard", () => {
   });
 
   test("a 3xx response is not followed", async () => {
+    const config = (await import("@/config")).default;
     const { deliverWebhookOnce } = await import("@/baileys/connection");
+    const previous = { ...config.webhook };
+    const seen: string[] = [];
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
-      fetch: () =>
-        new Response(null, {
-          status: 302,
-          headers: { Location: "http://169.254.169.254/latest/meta-data" },
-        }),
+      async fetch(request) {
+        seen.push(new URL(request.url).pathname);
+        await request.text();
+        return new Response(null, { status: 302, headers: { Location: "/other" } });
+      },
     });
     try {
-      const result = await deliverWebhookOnce(
-        `http://127.0.0.1:${server.port}/hook`,
-        { probe: true },
-        "",
-        3000,
-      );
+      config.webhook.blockInternal = true;
+      config.webhook.internalOrigins = [];
+      const target = new URL("/hook", server.url).href;
+      expect((await deliverWebhookOnce(target, { probe: true }, "", 3000)).status).toBe(0);
+      expect(seen).toEqual([]);
+      config.webhook.internalOrigins = [server.url.origin];
+      const result = await deliverWebhookOnce(target, { probe: true }, "", 3000);
       expect(result.ok).toBe(false);
       expect(result.status).toBe(302);
       expect(result.error).toBe("Redirect not followed");
+      expect(seen).toEqual(["/hook"]);
     } finally {
       server.stop(true);
+      Object.assign(config.webhook, previous);
     }
   });
 });

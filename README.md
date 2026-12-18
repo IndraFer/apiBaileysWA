@@ -569,10 +569,14 @@ Credentials per endpoint live in the encrypted blob, never in the prompt:
 { "apiKey": "sk-or-...", "endpoints": { "web_search": { "headers": { "X-API-Key": "..." } } } }
 ```
 
-Safety limits: URL always comes from configuration (never from the model),
-optional private-host block (`AI_TOOL_BLOCK_INTERNAL`), per-endpoint timeout,
-response truncation (`AI_TOOL_MAX_RESPONSE_CHARS`) and `AI_TOOL_MAX_ROUNDS` to
-stop tool loops.
+Safety limits: the configured URL fixes the destination origin. Connections
+use validated DNS addresses and do not follow redirects. Private tool targets
+are blocked by default. To reach an internal service you trust, add its exact
+origin to `AI_TOOL_INTERNAL_ORIGINS` (including scheme and port, without a path).
+Per-endpoint deadlines, bounded response reads, `AI_TOOL_MAX_RESPONSE_CHARS`,
+and `AI_TOOL_MAX_ROUNDS` limit work. This policy does not change the separately
+configured SearXNG connection. Incoming link previews are off by default;
+`AI_LINK_PREVIEWS_ENABLED=true` enables public HTML previews only.
 
 > **Status:** routing window, human-activity detection, idle **debounce**,
 > provider call, tool-calling and AI→human handoff are implemented.
@@ -1744,12 +1748,13 @@ Outbound delivery is hardened per receiver URL (see `.env.example`):
 - **Dead-letter** — `WEBHOOK_DEAD_LETTER_ENABLED` keeps deliveries that
   exhausted retries (in-memory, optionally persisted as JSONL to
   `WEBHOOK_DEAD_LETTER_DIR`) for manual replay via the dashboard.
-- **SSRF guard** — redirects are never followed, and when
-  `WEBHOOK_BLOCK_INTERNAL=true` the hostname is resolved and every answer is
-  checked against private/loopback/link-local ranges (textual checks alone miss
-  DNS rebinding). `WEBHOOK_BLOCK_INTERNAL=true` rejects webhook URLs
-  pointing at localhost / private networks (off by default so local testing
-  works).
+- **SSRF guard** — webhook and agent dispatches never follow redirects. The
+  gateway validates the resolved addresses and connects directly to a validated
+  address without a second DNS lookup. Private targets are blocked by default.
+  Set `WEBHOOK_INTERNAL_ORIGINS` to exact origins of trusted dedicated receivers
+  (e.g. `http://receiver:8080`) before upgrading an internal integration. Keep
+  the private-host checks on; a broad `false` opt-out permits all internal
+  targets. Use network egress restrictions as an additional control.
 
 Available events:
 
@@ -1998,9 +2003,12 @@ baileys-wa-api/
 
 | Variable | Default | Description |
 |---|---|---|
-| `WEBHOOK_BLOCK_INTERNAL` | `false` | Refuse webhook targets that resolve to private/loopback addresses |
+| `WEBHOOK_BLOCK_INTERNAL` | `true` | Refuse private/loopback webhook and agent dispatch targets |
+| `WEBHOOK_INTERNAL_ORIGINS` | empty | Comma-separated trusted private receiver origins |
 | `MEDIA_BLOCK_INTERNAL` | `true` | Refuse media downloads from private/loopback addresses |
-| `AI_TOOL_BLOCK_INTERNAL` | `false` | Refuse configured knowledge-endpoint URLs pointing at private hosts |
+| `AI_TOOL_BLOCK_INTERNAL` | `true` | Refuse configured knowledge-endpoint URLs pointing at private hosts |
+| `AI_TOOL_INTERNAL_ORIGINS` | empty | Comma-separated trusted private knowledge-endpoint origins |
+| `AI_LINK_PREVIEWS_ENABLED` | `false` | Use bounded public HTML previews of incoming links as untrusted AI context |
 | `WEBHOOK_RETRYABLE_STATUSES` | `408,425,429,500,502,503,504` | Statuses that trigger a retry |
 | `IGNORE_GROUP_MESSAGES` | `false` | Global switch that drops every group message before any policy runs |
 | — | — | WhatsApp's own messages are skipped before any auto-reply runs, with no configuration: its official accounts (`0`, `16505361212`, Meta AI, the server JID — matched by number so `@c.us` and `@s.whatsapp.net` both count) plus any system notice or protocol message. Ordinary WhatsApp Business customers are unaffected |

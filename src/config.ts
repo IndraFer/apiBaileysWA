@@ -1,5 +1,6 @@
 import type { LevelWithSilentOrString } from "pino";
 import { readAgentReplyTokens } from "@/lib/agentTokens";
+import { internalOrigins } from "@/lib/pinnedHttp";
 
 const {
   NODE_ENV,
@@ -67,6 +68,7 @@ const {
   WEBHOOK_DEAD_LETTER_ENABLED,
   WEBHOOK_DEAD_LETTER_DIR,
   WEBHOOK_BLOCK_INTERNAL,
+  WEBHOOK_INTERNAL_ORIGINS,
   BROADCAST_MIN_DELAY_MS,
   BROADCAST_MAX_DELAY_MS,
   BROADCAST_BATCH_SIZE,
@@ -152,6 +154,8 @@ const {
   AI_TOOL_TIMEOUT_MS,
   AI_TOOL_MAX_RESPONSE_CHARS,
   AI_TOOL_BLOCK_INTERNAL,
+  AI_TOOL_INTERNAL_ORIGINS,
+  AI_LINK_PREVIEWS_ENABLED,
   AI_GUARD_ENABLED,
   AI_GUARD_BLOCK_SCORE,
   AI_GUARD_MAX_STRIKES,
@@ -422,7 +426,8 @@ const config = {
      * testing against http://localhost/127.0.0.1 receivers keeps working.
      * Enable in production when webhook URLs may be set by untrusted users.
      */
-    blockInternal: WEBHOOK_BLOCK_INTERNAL === "true",
+    blockInternal: WEBHOOK_BLOCK_INTERNAL !== "false",
+    internalOrigins: internalOrigins(WEBHOOK_INTERNAL_ORIGINS),
   },
 
   /**
@@ -530,7 +535,9 @@ const config = {
     toolTimeoutMs: AI_TOOL_TIMEOUT_MS ? Number(AI_TOOL_TIMEOUT_MS) : 8000,
     toolMaxResponseChars: AI_TOOL_MAX_RESPONSE_CHARS ? Number(AI_TOOL_MAX_RESPONSE_CHARS) : 2000,
     /** When true, configured tool URLs pointing at private hosts are refused. */
-    toolBlockInternal: AI_TOOL_BLOCK_INTERNAL === "true",
+    toolBlockInternal: AI_TOOL_BLOCK_INTERNAL !== "false",
+    toolInternalOrigins: internalOrigins(AI_TOOL_INTERNAL_ORIGINS),
+    linkPreviewsEnabled: AI_LINK_PREVIEWS_ENABLED === "true",
     /**
      * Prompt-injection tripwire and abuse control. Heuristics are a signal, not
      * a boundary: the real limits are allowlisted tools, no secrets in the
