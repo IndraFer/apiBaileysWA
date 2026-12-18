@@ -2,7 +2,7 @@ FROM oven/bun:alpine
 WORKDIR /app
 
 COPY package.json ./
-RUN bun install --production
+RUN apk upgrade --no-cache && bun install --production
 
 COPY tsconfig.json ./
 COPY src ./src

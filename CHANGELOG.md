@@ -15,7 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **External agent only:** Replace `AI_SERVICE_TOKEN` with session-scoped reply tokens and a separate signing secret before upgrade. See the [agent migration](README.md#agent-replies-webhook-driver).
 - **REST integrations:** Review the retirement of `/media/file/:id`, URL-only media inputs, and timeout behavior in [unified sends](README.md#unified-send-third-party-friendly). Use a session-scoped key for the intended sender.
 - **Dashboard and proxy:** Sign in again after upgrade. Confirm the public origin and make the trusted proxy overwrite forwarding headers if enabled. Fresh installs require a first-admin bootstrap token.
-- **Docker:** Keep existing data and [prepare volume permissions](README.md#prepare-bind-mounts-before-starting-or-upgrading). Host ports now bind to loopback by default. Images are not published or deployed by the repository.
+- **Runtime and Docker:** Bare Node deployments need Node 22.12 or newer for Hono 5. The Node image moves to Node 26 LTS. Keep existing bind-mount data and [prepare volume permissions](README.md#prepare-bind-mounts-before-starting-or-upgrading). Published ports bind to loopback by default.
 
 ### Added
 
@@ -25,7 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Upgrade to Baileys 7.2.4 without changing the gateway's file/Redis auth keys, storage paths, or reconnect policy.
-- Update compatible dependencies, including Chart.js 4.6.3 with refreshed SRI. Keep Hono on the latest 4.x release to preserve Node 20 compatibility.
+- Upgrade the HTTP framework to Hono 5.0.3 and the Node container to Node 26 LTS. Update compatible dependencies, including Chart.js 4.6.3 with refreshed SRI.
 - Keep unified send slots occupied until the transport settles. Report ambiguous timeouts as non-retryable and skip sending if a deadline expires during preflight.
 - Bound AI provider responses to 1 MiB and use a single deadline for each completion and its retries. Return a provider failure instead of waiting beyond the retry budget.
 - Limit dashboard event streams per account and disconnect slow consumers before pending writes build up.
@@ -36,7 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Update the self-hosted DOMPurify bundle to 3.5.1 and refresh Subresource Integrity to address GHSA-hrxw-jjj6-2g2j.
 - Enforce session scope on legacy sends and dashboard event snapshots and streams. Chat Rooms uses a separate session-scoped activity stream.
-- Validate outbound message types and fetch bounded HTTP(S) attachments before sending. Baileys no longer interprets external input as a file path or fetches previews from outgoing text.
+- Validate outbound message types and fetch bounded HTTP(S) attachments before sending, including from dashboard Messaging. Baileys no longer interprets external input as a file path or fetches previews from outgoing text.
 - Scope agent reply tokens to one session and separate them from webhook signing. See the README for credential and destination migration before upgrading.
 - Retire global legacy media file downloads with `410`. Use a scoped download from a retained message instead.
 - Require a temporary setup token for the first dashboard admin. Corrupt user stores block setup rather than permitting a new admin.

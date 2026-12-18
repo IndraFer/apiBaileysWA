@@ -87,7 +87,7 @@ unavailable, the numeric cards still work.
 ### 1. Prerequisite (Choose One Runtime)
 
 - **Bun**: Ultra-fast, ideal for VPS or Home Servers (Recommended).
-- **Node.js**: Standard, portable, ideal for cPanel VPS or traditional Node.js hosting.
+- **Node.js**: Use Node 22.12 or newer for Hono 5. Node 26 LTS is recommended and is the default for the Node Docker image.
 - **Docker**: Containerized deployment. Ensure you have Docker Compose installed.
 
 ### 2. Local Setup (Bun OR Node.js)
