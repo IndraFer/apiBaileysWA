@@ -1,29 +1,70 @@
 /** Webhooks Page — per-session webhook URL and event selection */
 (() => {
-  const ALL_EVENTS = [
-    "connection.update",
-    "messages.upsert",
-    "messages.update",
-    "messages.delete",
-    "messages.reaction",
-    "messages.media-update",
-    "message-receipt.update",
-    "chats.upsert",
-    "chats.update",
-    "chats.delete",
-    "contacts.upsert",
-    "contacts.update",
-    "groups.upsert",
-    "groups.update",
-    "group-participants.update",
-    "presence.update",
-    "call",
-    "labels.edit",
-    "labels.association",
-    "blocklist.set",
-    "blocklist.update",
-    "messaging-history.set",
+  const EVENT_GROUPS = [
+    {
+      title: "Messages",
+      events: [
+        ["messages.upsert", "Incoming and outgoing messages."],
+        ["messages.update", "Edits and message status changes."],
+        ["messages.delete", "Messages removed from a chat."],
+        ["messages.reaction", "Emoji reactions added, changed, or removed."],
+        ["messages.media-update", "Media updates, such as media retry results."],
+        ["message-receipt.update", "Delivery, read, or playback receipts."],
+      ],
+    },
+    {
+      title: "Chats & Contacts",
+      events: [
+        ["chats.upsert", "Chats added or refreshed."],
+        ["chats.update", "Changes to chats, such as unread counts."],
+        ["chats.delete", "Chats removed from the chat list."],
+        ["contacts.upsert", "Contacts added or refreshed."],
+        ["contacts.update", "Changes to existing contacts."],
+      ],
+    },
+    {
+      title: "Groups & Labels",
+      events: [
+        ["groups.upsert", "Groups added or refreshed."],
+        ["groups.update", "Group details or settings changed."],
+        ["group-participants.update", "Members joined, left, or changed roles."],
+        ["labels.edit", "WhatsApp labels created, edited, or deleted."],
+        ["labels.association", "Labels attached to or removed from chats or messages."],
+      ],
+    },
+    {
+      title: "Connection & Activity",
+      events: [
+        ["connection.update", "Session connection or pairing status changed."],
+        ["presence.update", "Availability, typing, or recording changed."],
+        ["call", "WhatsApp call activity, including incoming offers."],
+        ["blocklist.set", "The full blocklist was received."],
+        ["blocklist.update", "Contacts were blocked or unblocked."],
+        ["messaging-history.set", "History arrived when full history sync is enabled."],
+      ],
+    },
   ];
+  const ALL_EVENTS = EVENT_GROUPS.flatMap(({ events }) => events.map(([event]) => event));
+
+  function renderEventGroups(selectedEvents) {
+    return EVENT_GROUPS.map(
+      ({ title, events }) => `
+        <fieldset class="webhook-event-group">
+          <legend>${escapeHtml(title)}</legend>
+          ${events.map(([event, help]) => `
+            <label class="toggle-row webhook-event-row">
+              <input type="checkbox" role="switch" class="toggle-input" name="webhook-event"
+                value="${event}" aria-labelledby="wh-label-${event}" aria-describedby="wh-help-${event}"
+                ${selectedEvents.includes(event) ? "checked" : ""} />
+              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+              <span class="toggle-copy">
+                <code id="wh-label-${event}">${event}</code>
+                <small id="wh-help-${event}">${escapeHtml(help)}</small>
+              </span>
+            </label>`).join("")}
+        </fieldset>`,
+    ).join("");
+  }
 
   const SAMPLE_EVENT_DATA = {
     "connection.update": {
@@ -62,6 +103,15 @@
       .replace(/'/g, "&#39;");
   }
 
+  const GENERATED_SESSION_ID = /^s_[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+
+  function withDisplayName(session) {
+    const id = session.sessionId || session.id || "";
+    const name = typeof session.sessionName === "string" ? session.sessionName.trim() : "";
+    // The sessions API may supply the generated ID as a fallback name.
+    return { ...session, sessionName: name === id && GENERATED_SESSION_ID.test(id) ? "" : name };
+  }
+
   let webhookSessions = [];
   let selectedWebhookSessionId = "";
   let selectedLogSessionId = "";
@@ -90,7 +140,7 @@
 
   window.WebhooksPage = {
     async render() {
-      const sessions = await this.getSessions();
+      const sessions = (await this.getSessions()).map(withDisplayName);
       webhookSessions = sessions;
 
       selectedWebhookSessionId =
@@ -209,7 +259,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
         <div class="card">
           <div class="card-header">
             <h3>Webhook Delivery Logs</h3>
-            <div class="flex gap-1">
+            <div class="webhook-log-actions flex gap-1">
               <select id="webhook-log-session" class="input input-sm" title="Filter logs by session">
                 <option value="">All sessions</option>
                 ${sessions
@@ -338,7 +388,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
         <div class="card mb-1 u-bg-input">
           <div class="flex items-center justify-between mb-1">
             <div class="flex items-center gap-1">
-              <strong>${sid}</strong>
+              <strong>${escapeHtml(UI.sessionLabel(session, webhookSessions))}</strong>
               ${
                 session.connected
                   ? '<span class="badge badge-success"><span class="badge-dot pulse"></span>CONNECTED</span>'
@@ -348,30 +398,23 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
           </div>
 		  <form id="wh-form-${sid}" data-session-id="${sid}">
             <div class="form-group">
-              <label>Webhook URL</label>
+              <label for="wh-url-${sid}">Webhook URL</label>
               <input type="url" id="wh-url-${sid}" placeholder="https://your-server.com/webhook" value="${escapeHtml(session.webhookUrl || "")}" />
               <small class="text-muted">Save an empty URL to remove this session's URL and signing secrets. A server-wide webhook URL can still apply.</small>
             </div>
 						<div class="form-group">
-							<label>Webhook Secret</label>
+							<label for="wh-secret-${sid}">Webhook Secret</label>
 							<div class="input-password-wrapper">
 								<input type="password" id="wh-secret-${sid}" placeholder="${session.hasWebhookSecret ? `Configured (••••${escapeHtml(session.webhookSecretLast4 || "")}) — leave blank to keep` : "Optional x-webhook-secret value"}" value="" autocomplete="off" />
 								${window.passwordToggleHtml("wh-secret-" + sid)}
 							</div>
 						</div>
-            <div class="form-group">
-              <label>Events</label>
-              <div class="checkbox-group">
-                ${ALL_EVENTS.map(
-                  (ev) => `
-                  <label class="checkbox-item">
-                    <input type="checkbox" value="${ev}" ${selectedEvents.includes(ev) ? "checked" : ""} /> ${ev}
-                  </label>`,
-                ).join("")}
-              </div>
-              <small class="text-muted">No selection allows all events permitted by the server.</small>
-            </div>
-            <div class="flex gap-1">
+            <section class="webhook-events form-group" aria-labelledby="webhook-events-title">
+              <h4 id="webhook-events-title">Event Subscriptions</h4>
+              <p class="text-sm">All events are on by default. Turn off events you do not need, then save. If you leave every switch off, the server treats it as no session filter.</p>
+              <div class="webhook-event-grid">${renderEventGroups(selectedEvents)}</div>
+            </section>
+            <div class="webhook-form-actions flex gap-1">
               <button type="submit" class="btn btn-primary btn-sm">Save Webhook</button>
               <button type="button" class="btn btn-outline btn-sm" data-action="test-webhook" data-session-id="${sid}">Test Connection</button>
               <button type="button" class="btn btn-outline btn-sm" data-action="rotate-webhook-secret" data-session-id="${sid}">Rotate Secret</button>
@@ -386,7 +429,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
       const webhookSecret = document.getElementById(`wh-secret-${sessionId}`).value.trim();
       const form = document.getElementById(`wh-form-${sessionId}`);
       const eventChecks = Array.from(
-        form?.querySelectorAll('input[type="checkbox"]:checked') || [],
+        form?.querySelectorAll('input[name="webhook-event"]:checked') || [],
       ).map((el) => el.value);
 
       const result = await API.put(`/sessions/${sessionId}/webhook`, {
@@ -487,6 +530,9 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
         }
       };
 
+      const sessionsById = new Map(
+        webhookSessions.map((session) => [session.sessionId || session.id, session]),
+      );
       return `<div class="table-wrapper"><table>
         <thead><tr><th>Time</th><th>Session</th><th>Event</th><th>Status</th><th>Latency</th><th>Info</th></tr></thead>
         <tbody>${logs
@@ -501,9 +547,13 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
             const latencyLabel = Number.isFinite(log.latencyMs)
               ? `${Math.max(0, Number(log.latencyMs))} ms`
               : "-";
+            const session = sessionsById.get(log.sessionId);
+            const name = session
+              ? UI.sessionLabel(session, webhookSessions)
+              : "Unavailable Session";
             return `<tr>
               <td>${new Date(log.timestamp).toLocaleTimeString()}</td>
-              <td>${escapeHtml(window.App.getSessionLabel(log.sessionId))}</td>
+              <td>${escapeHtml(name)}</td>
               <td class="font-mono text-xs">${escapeHtml(log.event)}</td>
               <td><span class="badge ${statusClass} webhook-status-badge" title="${escapeHtml(log.status)}">${statusLabel}</span></td>
               <td class="text-xs text-muted webhook-latency">${latencyLabel}</td>
