@@ -142,6 +142,30 @@ function message(
   return { key: { id: randomUUID(), remoteJid: jid, fromMe: false }, message: content };
 }
 
+test.each([false, true])(
+  "reaction does not trigger static or AI replies (AI=%s)",
+  async (enabled) => {
+    const f = await fixture({ ...routingOptions, ai: { ...routingOptions.ai, enabled } }, true);
+    const reaction = message(phone, {
+      reactionMessage: { key: { id: "original", remoteJid: phone }, text: "👍" },
+    });
+    const encrypted = message(phone, {
+      encReactionMessage: { targetMessageKey: { id: "original", remoteJid: phone } },
+    });
+    await f.receive(reaction, encrypted);
+    expect(f.sent).toEqual([]);
+    expect(f.session.aiPending).toBe(0);
+    expect(f.generate).not.toHaveBeenCalled();
+    await f.receive(reaction, message(other));
+    if (enabled) {
+      expect(f.session.aiPending).toBe(1);
+      await f.flush(other);
+      expect(f.generate).toHaveBeenCalledTimes(1);
+    }
+    expect(f.sent).toEqual([other]);
+  },
+);
+
 const humanIdleMs = 15 * 60_000;
 const handoffPauseMs = 7 * 60_000;
 const routingOptions: Partial<SessionOptions> = {

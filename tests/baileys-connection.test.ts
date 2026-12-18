@@ -310,6 +310,87 @@ test("incoming message webhook includes only verified direct contact numbers and
   });
 });
 
+test("buffered and native reactions deliver once under messages.reaction", async () => {
+  const received: Array<{ event: string; data: unknown }> = [];
+  const [added, removed, decrypted] = Array.from({ length: 3 }, () =>
+    Promise.withResolvers<void>(),
+  ) as [PromiseWithResolvers<void>, PromiseWithResolvers<void>, PromiseWithResolvers<void>];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      received.push(await req.json());
+      [added, removed, decrypted][received.length - 1]?.resolve();
+      return new Response("ok");
+    },
+  });
+  const previous = {
+    blockInternal: config.webhook.blockInternal,
+    allowedEvents: config.webhook.allowedEvents,
+  };
+  Object.assign(config.webhook, {
+    blockInternal: false,
+    allowedEvents: new Set(["MESSAGES_REACTION"]),
+  });
+  cleanups.push(() => {
+    Object.assign(config.webhook, previous);
+    server.stop(true);
+  });
+  const { connection, sockets } = fixture(true, {
+    webhookUrl: `http://127.0.0.1:${server.port}`,
+    webhookSecret: "fixture-webhook-signature",
+    webhookEvents: ["messages.reaction"],
+    autoReadMessages: false,
+  });
+  await connection.connect();
+  const ev = sockets[0]!.ev;
+  const jid = "628123456789@s.whatsapp.net";
+  const target = { id: "target", remoteJid: jid, fromMe: true };
+  const author = { id: "reaction-carrier", remoteJid: jid, fromMe: false };
+  ev.buffer();
+  ev.emit("messages.upsert", {
+    type: "notify",
+    messages: [
+      { key: target, message: { conversation: "Original" }, messageTimestamp: 100 },
+      {
+        key: author,
+        message: { reactionMessage: { key: target, text: "👍" } },
+        messageTimestamp: 101,
+      },
+    ],
+  });
+  ev.emit("messages.reaction", [{ key: target, reaction: { key: author, text: "👍" } }]);
+  ev.flush();
+  // The event buffer folds the native reaction into the original upsert.
+  await added.promise;
+  ev.emit("messages.reaction", [{ key: target, reaction: { key: author, text: "👍" } }]);
+  ev.emit("messages.upsert", {
+    type: "notify",
+    messages: [
+      { key: { ...author, id: "remove" }, message: { reactionMessage: { key: target, text: "" } } },
+    ],
+  });
+  await removed.promise;
+  const encryptedKey = { ...author, id: "enc-reaction" };
+  ev.buffer();
+  ev.emit("messages.upsert", {
+    type: "notify",
+    messages: [
+      { key: target, message: { conversation: "Original" } },
+      { key: encryptedKey, message: { encReactionMessage: { targetMessageKey: target } } },
+    ],
+  });
+  ev.emit("messages.reaction", [{ key: target, reaction: { key: encryptedKey, text: "💚" } }]);
+  ev.flush();
+  await decrypted.promise;
+  expect(received.map((event) => event.event)).toEqual(Array(3).fill("messages.reaction"));
+  expect(received[0]?.data).toEqual([{ key: target, reaction: { key: author, text: "👍" } }]);
+  expect(received[1]?.data).toEqual([
+    { key: target, reaction: { key: { ...author, id: "remove" }, text: "" } },
+  ]);
+  expect(received[2]?.data).toEqual([{ key: target, reaction: { key: encryptedKey, text: "💚" } }]);
+});
+
 test("a real Baileys socket closing before QR settles pairing without an extra retry", async () => {
   const { connection, socketFactory, onClosed } = fixture(false, {
     usePairingCode: true,

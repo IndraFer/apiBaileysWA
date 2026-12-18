@@ -28,6 +28,11 @@ import NodeCache from "node-cache";
 import { toDataURL } from "qrcode";
 import { type AuthStateResult, useAuthState } from "@/baileys/authState";
 import { downloadMediaFromMessages } from "@/baileys/helpers/downloadMedia";
+import {
+  type MessageReaction,
+  reactionContent,
+  reactionFromMessage,
+} from "@/baileys/helpers/messageReaction";
 import { isSystemMessage, shouldIgnoreJid } from "@/baileys/helpers/shouldIgnoreJid";
 import { downloadImageForVision } from "@/baileys/helpers/visionMedia";
 import { humanizeReadBeforeReply, resolveHumanizeOptions } from "@/baileys/replyEngine";
@@ -318,6 +323,7 @@ export class BaileysConnection {
    */
   /** Ids of messages this API sent, with the time, so they age out by clock. */
   private apiSentAt = new Map<string, number>();
+  private forwardedReactions = new LRUCache<string, true>({ max: 4096, ttl: 10 * 60_000 });
   /** Consecutive blocked messages per conversation (abuse control). */
   private guardStrikes = new Map<string, number>();
   /** Per-conversation debounce and human-pause state machine. */
@@ -586,9 +592,7 @@ export class BaileysConnection {
       this.sendToWebhook({ sessionId: this.sessionId, event: "messages.delete", data: m });
     });
 
-    this.socket.ev.on("messages.reaction", (m) => {
-      this.sendToWebhook({ sessionId: this.sessionId, event: "messages.reaction", data: m });
-    });
+    this.socket.ev.on("messages.reaction", (reactions) => this.forwardReactions(reactions));
 
     this.socket.ev.on("messages.media-update", (m) => {
       this.sendToWebhook({ sessionId: this.sessionId, event: "messages.media-update", data: m });
@@ -836,8 +840,58 @@ export class BaileysConnection {
     this.reconnectTimer.unref?.();
   }
 
-  private async handleMessagesUpsert(data: BaileysEventMap["messages.upsert"]) {
+  private forwardReactions(reactions: MessageReaction[]): void {
+    const fresh = reactions.filter(({ key, reaction }) => {
+      const id = reaction.key?.id;
+      if (!id || !key?.id) return Boolean(key?.id);
+      const roomJid = reaction.key?.remoteJid || key.remoteJid;
+      const room = roomJid ? jidNormalizedUser(roomJid) : "";
+      const cacheKey = JSON.stringify([this.store.lidToPn.get(room) ?? room, key.id, id]);
+      if (this.forwardedReactions.has(cacheKey)) return false;
+      this.forwardedReactions.set(cacheKey, true);
+      return true;
+    });
+    if (fresh.length) {
+      void this.sendToWebhook({
+        sessionId: this.sessionId,
+        event: "messages.reaction",
+        data: fresh,
+      });
+    }
+  }
+
+  private withoutReactionMessages(data: BaileysEventMap["messages.upsert"]) {
+    const messages: WAMessage[] = [];
+    const reactions: MessageReaction[] = [];
+    const encryptedIds = new Set<string>();
+    for (const message of data.messages) {
+      const content = reactionContent(message);
+      if (!content) messages.push(message);
+      else if (content.encReactionMessage && message.key.id) encryptedIds.add(message.key.id);
+      else {
+        const reaction = reactionFromMessage(message);
+        if (reaction) reactions.push(reaction);
+      }
+    }
+    // Baileys can fold a decrypted native event into the target upsert. Use
+    // the carrier ID to distinguish a new reaction from a history snapshot.
+    if (encryptedIds.size) {
+      for (const message of messages) {
+        for (const reaction of message.reactions ?? []) {
+          if (reaction.key?.id && encryptedIds.has(reaction.key.id)) {
+            reactions.push({ key: message.key, reaction });
+          }
+        }
+      }
+    }
+    this.forwardReactions(reactions);
+    return { ...data, messages };
+  }
+
+  private async handleMessagesUpsert(upsert: BaileysEventMap["messages.upsert"]) {
     const receivedAt = Date.now();
+    const data = this.withoutReactionMessages(upsert);
+    if (!data.messages.length) return;
     const routing = resolveRoutingConfig(this.options.routing);
     this.observeHandoverInbound(data.messages);
     this.observeManualReplies(

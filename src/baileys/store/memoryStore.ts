@@ -1,8 +1,13 @@
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { BaileysEventEmitter, WAMessage } from "@whiskeysockets/baileys";
+import type { BaileysEventEmitter, proto, WAMessage, WAMessageKey } from "@whiskeysockets/baileys";
 import { jidNormalizedUser, toNumber } from "@whiskeysockets/baileys";
+import {
+  type MessageReaction,
+  reactionContent,
+  reactionFromMessage,
+} from "@/baileys/helpers/messageReaction";
 import logger from "@/lib/logger";
 
 interface StoreConfig {
@@ -99,10 +104,19 @@ export class MemoryStore extends EventEmitter {
       }
     });
 
+    ev.on("messages.reaction", (reactions) => {
+      for (const reaction of reactions) this.applyReaction(reaction);
+    });
+
     ev.on("messages.upsert", ({ messages: newMessages, type }) => {
       this.dirty = true;
+      const reactionMessages: WAMessage[] = [];
       for (const msg of newMessages) {
         try {
+          if (reactionContent(msg)) {
+            reactionMessages.push(msg);
+            continue;
+          }
           if (!msg.key.remoteJid) continue;
           const jid = this.canonicalRoomJid(msg.key.remoteJid, msg.key.remoteJidAlt);
           // Create the room for every upsert type. Some Baileys versions deliver
@@ -129,6 +143,7 @@ export class MemoryStore extends EventEmitter {
           // Ignore individual message errors
         }
       }
+      this.applyReactionMessages(reactionMessages);
     });
 
     ev.on("messaging-history.set", ({ chats, contacts, messages, lidPnMappings }) => {
@@ -155,8 +170,13 @@ export class MemoryStore extends EventEmitter {
           // Skip invalid contacts
         }
       }
+      const reactionMessages: WAMessage[] = [];
       for (const msg of messages || []) {
         try {
+          if (reactionContent(msg)) {
+            reactionMessages.push(msg);
+            continue;
+          }
           if (!msg.key.remoteJid) continue;
           const jid = this.canonicalRoomJid(msg.key.remoteJid, msg.key.remoteJidAlt);
           this.addMessage(jid, msg);
@@ -164,6 +184,7 @@ export class MemoryStore extends EventEmitter {
           // Skip invalid messages
         }
       }
+      this.applyReactionMessages(reactionMessages);
     });
 
     ev.on("chats.upsert", (newChats) => {
@@ -303,15 +324,76 @@ export class MemoryStore extends EventEmitter {
     }
   }
 
+  private reactionAuthor(reaction: proto.IReaction, room: string): string {
+    const key = reaction.key as WAMessageKey | undefined;
+    if (key?.fromMe) return "self";
+    const participant = key?.participant;
+    if (room.endsWith("@g.us")) {
+      return participant ? this.canonicalRoomJid(participant, key?.participantAlt) : "";
+    }
+    return room;
+  }
+
+  private mergeReaction(message: WAMessage, reaction: proto.IReaction, room: string): void {
+    const actor = this.reactionAuthor(reaction, room);
+    if (!actor) return;
+    const existing = message.reactions ?? [];
+    const prior = existing.find((entry) => this.reactionAuthor(entry, room) === actor);
+    if (prior?.key?.id && prior.key.id === reaction.key?.id) return;
+    if (
+      prior?.senderTimestampMs != null &&
+      reaction.senderTimestampMs != null &&
+      toNumber(prior.senderTimestampMs) > toNumber(reaction.senderTimestampMs)
+    )
+      return;
+    // Keep empty removals on the retained message so older snapshots cannot
+    // resurrect an emoji. The dashboard only displays nonempty reactions.
+    message.reactions = [
+      ...existing.filter((entry) => this.reactionAuthor(entry, room) !== actor),
+      { ...reaction, text: reaction.text ?? "" },
+    ];
+  }
+
+  private applyReaction({ key, reaction }: MessageReaction): void {
+    if (!key?.id || !key.remoteJid) return;
+    const actorKey = reaction.key as WAMessageKey | undefined;
+    const actorRoom = actorKey?.remoteJid
+      ? this.canonicalRoomJid(actorKey.remoteJid, actorKey.remoteJidAlt)
+      : null;
+    const room = this.canonicalRoomJid(key.remoteJid, key.remoteJidAlt);
+    if (actorRoom && actorRoom !== room) return;
+    const message = this.getMessage(room, key.id);
+    if (!message) return;
+    this.mergeReaction(message, reaction, room);
+    this.dirty = true;
+  }
+
+  private applyReactionMessages(messages: WAMessage[]): void {
+    for (const message of messages) {
+      const event = reactionFromMessage(message);
+      if (event) {
+        event.reaction.senderTimestampMs ??=
+          toNumber(message.messageTimestamp ?? 0) * 1000 || undefined;
+        this.applyReaction(event);
+      }
+    }
+  }
+
   private addMessage(jid: string, msg: WAMessage): boolean {
     if (!this.messages.has(jid)) {
       this.messages.set(jid, new Map());
     }
 
     const chatMessages = this.messages.get(jid);
-    if (!chatMessages || !msg.key.id) return false;
-    const isNew = !chatMessages.has(msg.key.id);
-    chatMessages.set(msg.key.id, msg);
+    const id = msg.key.id;
+    if (!chatMessages || !id) return false;
+    const previous = chatMessages.get(id);
+    if (previous?.reactions?.length) {
+      const incoming = msg.reactions ?? [];
+      msg = { ...msg, reactions: previous.reactions };
+      for (const reaction of incoming) this.mergeReaction(msg, reaction, jid);
+    }
+    chatMessages.set(id, msg);
 
     // Evict oldest if over limit
     if (chatMessages.size > this.maxMessagesPerChat) {
@@ -324,7 +406,7 @@ export class MemoryStore extends EventEmitter {
       }
     }
 
-    return isNew;
+    return !previous;
   }
 
   getMessage(jid: string, messageId: string): WAMessage | undefined {
@@ -550,9 +632,20 @@ export class MemoryStore extends EventEmitter {
 
       // Load messages
       if (data.messages) {
+        const reactionMessages: WAMessage[] = [];
         for (const [jid, msgs] of Object.entries(data.messages)) {
-          this.messages.set(jid, new Map(msgs as [string, WAMessage][]));
+          const retained = new Map<string, WAMessage>();
+          for (const [id, message] of msgs as [string, WAMessage][]) {
+            if (reactionContent(message)) reactionMessages.push(message);
+            else retained.set(id, message);
+          }
+          this.messages.set(jid, retained);
         }
+        reactionMessages.sort(
+          (a, b) => toNumber(a.messageTimestamp ?? 0) - toNumber(b.messageTimestamp ?? 0),
+        );
+        this.applyReactionMessages(reactionMessages);
+        if (reactionMessages.length) this.dirty = true;
       }
 
       // Load contacts

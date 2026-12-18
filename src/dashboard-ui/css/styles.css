@@ -2156,6 +2156,27 @@ details[open] > summary::before {
   background: var(--bg-card);
 }
 
+.msg-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-block-start: 0.25rem;
+}
+
+.msg-bubble.from-me .msg-reactions {
+  justify-content: flex-end;
+}
+
+.msg-reaction {
+  padding-inline: 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
 .msg-text {
   font-size: 0.88rem;
   color: var(--text-primary);

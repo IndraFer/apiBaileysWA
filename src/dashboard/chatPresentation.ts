@@ -175,7 +175,6 @@ export function describeChatMessage(message: WAMessage) {
     (content?.locationMessage || content?.liveLocationMessage ? "[Location]" : "") ||
     (content?.contactMessage || content?.contactsArrayMessage ? "[Contact]" : "") ||
     (poll ? `[Poll] ${poll.name || ""}`.trim() : "") ||
-    (content?.reactionMessage ? `[Reaction] ${content.reactionMessage.text || ""}`.trim() : "") ||
     (interactive || buttons || list || content?.templateMessage ? "[Interactive Message]" : "") ||
     (attachment
       ? ""

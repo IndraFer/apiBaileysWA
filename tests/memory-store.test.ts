@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { BaileysEventMap, WAMessage } from "@whiskeysockets/baileys";
 import { MemoryStore } from "@/baileys/store/memoryStore";
 
 const sessionId = "store-unread";
@@ -9,6 +10,75 @@ afterAll(() => {
 });
 
 const pn = "628123456789@s.whatsapp.net";
+
+test("reactions attach to retained bubbles, not unread counts or activity", async () => {
+  const id = "store-reaction-fixture";
+  const store = new MemoryStore({ sessionId: id, autoSaveInterval: 0 });
+  const events = new EventEmitter();
+  store.bind(events as unknown as Parameters<MemoryStore["bind"]>[0]);
+  const lid = "100002003@lid";
+  store.registerLidMapping(lid, pn);
+  const target = { id: "target", remoteJid: pn, fromMe: true };
+  const original: WAMessage = {
+    key: target,
+    messageTimestamp: 100,
+    message: { conversation: "Original" },
+  };
+  const reacted = (id: string, text: string, senderTimestampMs: number): WAMessage => ({
+    key: { id, remoteJid: lid, fromMe: false },
+    messageTimestamp: 200,
+    message: { reactionMessage: { key: { ...target, remoteJid: lid }, text, senderTimestampMs } },
+  });
+  const upsert = (...messages: WAMessage[]) =>
+    events.emit("messages.upsert", { type: "notify", messages });
+  try {
+    upsert(reacted("add", "👍", 200_000), original);
+    expect(store.loadMessages(pn).map(({ key }) => key.id)).toEqual(["target"]);
+    expect(store.getChatList()[0]).toMatchObject({ unreadCount: 0, conversationTimestamp: 100 });
+    expect(store.getMessage(pn, "target")?.reactions?.map(({ text }) => text)).toEqual(["👍"]);
+    const native: BaileysEventMap["messages.reaction"] = [
+      {
+        key: target,
+        reaction: {
+          key: { id: "update", remoteJid: pn, fromMe: false },
+          text: "🔥",
+          senderTimestampMs: 210_000,
+        },
+      },
+    ];
+    events.emit("messages.reaction", native);
+    expect(store.getMessage(pn, "target")?.reactions?.map(({ text }) => text)).toEqual(["🔥"]);
+    upsert(reacted("remove", "", 220_000));
+    upsert({ ...original, reactions: [native[0]!.reaction] }, reacted("delayed", "👍", 205_000));
+    expect(store.getMessage(pn, "target")?.reactions?.filter(({ text }) => text)).toEqual([]);
+    await store.writeToFile(true);
+    const reloaded = new MemoryStore({ sessionId: id, autoSaveInterval: 0 });
+    await reloaded.readFromFile();
+    expect(reloaded.loadMessages(pn).map(({ key }) => key.id)).toEqual(["target"]);
+    expect(reloaded.getMessage(pn, "target")?.reactions?.filter(({ text }) => text)).toEqual([]);
+
+    // Older versions wrote the carrier as a standalone message. On load it
+    // should attach to its retained target without changing the stored room.
+    writeFileSync(
+      `sessions/${id}_store.json`,
+      JSON.stringify({
+        lidMappings: [[lid, pn]],
+        messages: {
+          [pn]: [
+            ["target", original],
+            ["legacy", reacted("legacy", "💚", 300_000)],
+          ],
+        },
+      }),
+    );
+    await reloaded.readFromFile();
+    expect(reloaded.loadMessages(pn).map(({ key }) => key.id)).toEqual(["target"]);
+    expect(reloaded.getMessage(pn, "target")?.reactions?.map(({ text }) => text)).toEqual(["💚"]);
+  } finally {
+    store.markDeleted();
+    await store.destroy();
+  }
+});
 
 test("marking a chat read survives a snapshot write", async () => {
   const store = new MemoryStore({ sessionId, autoSaveInterval: 0 });

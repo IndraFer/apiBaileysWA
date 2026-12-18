@@ -286,6 +286,19 @@
     return `<div class="msg-actions">${pills.join("")}</div>`;
   }
 
+  function renderReactions(reactions) {
+    if (!Array.isArray(reactions)) return "";
+    const counts = new Map();
+    for (const reaction of reactions) {
+      const emoji = typeof reaction?.text === "string" ? reaction.text.trim() : "";
+      if (emoji) counts.set(emoji, (counts.get(emoji) || 0) + 1);
+    }
+    if (!counts.size) return "";
+    return `<div class="msg-reactions" role="group" aria-label="Reactions">${[...counts]
+      .map(([emoji, count]) => `<span class="msg-reaction">${escapeHtml(emoji)}${count > 1 ? ` ${count}` : ""}</span>`)
+      .join("")}</div>`;
+  }
+
   function isCurrentRoom(sessionId, jid) {
     return sessionId === selectedSessionId && jid === selectedJid;
   }
@@ -2598,6 +2611,7 @@
                   }
                   ${renderActions(payload.actions)}
                   <div class="msg-time"${fullTimestamp ? ` title="${escapeHtml(fullTimestamp)}"` : ""}>${time}${statusTag}</div>
+                  ${renderReactions(msg.reactions)}
                 </div>
               </div>`;
           })
