@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.2] - 2026-12-18
+
+### Fixed
+
+- Stack webhook event categories in priority order and align switches in up to three columns within each category.
+
 ## [3.1.1] - 2026-12-18
 
 ### Changed
