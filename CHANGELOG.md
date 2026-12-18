@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-18
+
+### Upgrade notes
+
+- **WhatsApp sessions:** Keep the existing files and Redis state. No SQLite migration or re-pair is expected. Do not run both builds against the same WhatsApp credentials.
+- **Direct AI Routing:** Keep the model Base URL, API key, and public RAG URLs that do not redirect. Approve trusted internal RAG or webhook origins explicitly. Incoming link context is opt-in via `AI_LINK_PREVIEWS_ENABLED`.
+- **External agent only:** Replace `AI_SERVICE_TOKEN` with session-scoped reply tokens and a separate signing secret before upgrade. See the [agent migration](README.md#agent-replies-webhook-driver).
+- **REST integrations:** Review the retirement of `/media/file/:id`, URL-only media inputs, and timeout behavior in [unified sends](README.md#unified-send-third-party-friendly). Use a session-scoped key for the intended sender.
+- **Dashboard and proxy:** Sign in again after upgrade. Confirm the public origin and make the trusted proxy overwrite forwarding headers if enabled. Fresh installs require a first-admin bootstrap token.
+- **Docker:** Keep existing data and [prepare volume permissions](README.md#prepare-bind-mounts-before-starting-or-upgrading). Host ports now bind to loopback by default. Images are not published or deployed by the repository.
+
 ### Added
 
 - Add dashboard link previews for **WhatsApp API Gateway** and a dedicated Apple touch icon. Configure `DASHBOARD_PUBLIC_ORIGIN` to publish absolute Open Graph and X/Twitter image URLs.
