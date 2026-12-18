@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Hono } from "hono";
+import { version } from "../package.json";
 import config from "@/config";
 import { loadDashboard } from "@/dashboard/loader";
 
@@ -10,7 +11,8 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
   const app = new Hono();
   loadDashboard(app);
   const url = "https://gateway.example.invalid/dashboard/";
-  const art = `${url}open-graph.png`;
+  const title = "Self-Hosted Messaging Gateway";
+  const art = `${url}open-graph.png?v=2`;
   try {
     for (const path of ["/dashboard/", "/dashboard/index.html"]) {
       const response = await app.request(path, {
@@ -18,23 +20,34 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       });
       expect(response.status).toBe(200);
       const html = await response.text();
-      expect(html).toContain("<title>WhatsApp API Gateway</title>");
+      expect(html).toContain(`<title>${title}</title>`);
+      expect(html).toContain(`id="auth-footer-version">v${version}</span>`);
+      expect(html).toContain(`property="og:title" content="${title}"`);
+      expect(html).toContain(`name="twitter:title" content="${title}"`);
+      expect(html).toContain(
+        'property="og:image:alt" content="Self-hosted messaging gateway with an unofficial integration for WhatsApp, AI routing, and a visual dashboard."',
+      );
+      expect(html).toContain(
+        'rel="icon" type="image/png" sizes="512x512" href="/dashboard/favico.png?v=2"',
+      );
       expect(html).toContain(`rel="canonical" href="${url}"`);
       expect(html).toContain(`property="og:image" content="${art}"`);
       expect(html).toContain(`property="og:image:secure_url" content="${art}"`);
       expect(html).toContain(`name="twitter:image" content="${art}"`);
       expect(html).toContain(
-        'rel="apple-touch-icon" sizes="180x180" href="/dashboard/apple-touch-icon.png"',
+        'rel="apple-touch-icon" sizes="180x180" href="/dashboard/apple-touch-icon.png?v=2"',
       );
       expect(html).not.toContain("untrusted-host.invalid");
       expect(html).not.toContain("untrusted-proxy.invalid");
       expect(html).not.toContain("DASHBOARD_SOCIAL_URLS");
     }
     for (const [asset, width, height] of [
-      ["open-graph.png", 1200, 630],
-      ["apple-touch-icon.png", 180, 180],
+      ["open-graph.png?v=2", 1200, 630],
+      ["apple-touch-icon.png?v=2", 180, 180],
+      ["favico.png?v=2", 512, 512],
     ] as const) {
       const response = await app.request(`/dashboard/${asset}`);
+      expect(response.status).toBe(200);
       expect(response.headers.get("Content-Type")).toContain("image/png");
       const png = Buffer.from(await response.arrayBuffer());
       expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
@@ -45,7 +58,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       const html = await (await app.request("/dashboard/")).text();
       expect(html).not.toContain('property="og:image"');
       expect(html).not.toContain('rel="canonical"');
-      expect(html).toContain('property="og:title" content="WhatsApp API Gateway"');
+      expect(html).toContain(`property="og:title" content="${title}"`);
     }
   } finally {
     Object.assign(config.dashboard, previous);

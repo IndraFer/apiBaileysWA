@@ -44,8 +44,8 @@ function socialUrls(): string {
   const origin = parseHttpOrigin(config.dashboard.publicOrigin);
   if (!origin) return "";
   const dashboard = `${origin}/dashboard/`;
-  const image = `${dashboard}open-graph.png`;
-  const alt = "WhatsApp API Gateway: unofficial, self-hosted, built with Hono and TypeScript. Runs on Bun or Node.js.";
+  const image = `${dashboard}open-graph.png?v=2`;
+  const alt = "Self-hosted messaging gateway with an unofficial integration for WhatsApp, AI routing, and a visual dashboard.";
   return [
     `<link rel="canonical" href="${dashboard}" />`,
     `<meta property="og:url" content="${dashboard}" />`,

@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-18
+
+### Changed
+
+- Use the project's circuit-style logo for the dashboard link preview, favicon, Apple touch icon, and dashboard branding. Title the preview **Self-Hosted Messaging Gateway** and describe WhatsApp as an unofficial integration.
+
 ## [4.0.0] - 2026-12-18
 
 ### Upgrade notes
