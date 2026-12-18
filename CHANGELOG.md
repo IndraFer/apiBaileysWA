@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-18
+
+### Added
+
+- Add scoped per-session health checks for REST clients and monitors. Reuse an existing REST API key and report the next reconnect time without exposing account details.
+- Retry temporary disconnects on paired sessions after waits of 30, 60, and 90 additional minutes once the short retry budget runs out.
+- Include verified phone numbers when available for incoming direct messages in `extra.contacts`, while preserving the original WhatsApp JID.
+
+### Fixed
+
+- Keep LID receivers intact on single-message REST sends instead of treating them as phone numbers.
+- Clear both stored session signing secrets when the Webhooks page saves an empty URL, and list all supported event subscriptions.
+
 ## [3.0.0] - 2026-12-07
 
 ### Added
