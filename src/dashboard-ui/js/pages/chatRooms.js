@@ -1165,6 +1165,7 @@
         );
         activeSelfJid = normalizeJid(currentSession?.user?.id || "");
         activeSelfLid = normalizeJid(currentSession?.user?.lid || "");
+        this.startPresenceStream();
         await this.loadChatList(true, true);
       });
 
@@ -1316,8 +1317,11 @@
 
     startPresenceStream() {
       this.stopPresenceStream();
-      // Cookie-authenticated stream (no token in the URL).
-      eventSource = new EventSource("/dashboard/api/events/stream");
+      if (!selectedSessionId) return;
+      // Cookie-authenticated stream; only presence and receipts for this session.
+      eventSource = new EventSource(
+        `/dashboard/api/sessions/${encodeURIComponent(selectedSessionId)}/chat-events`,
+      );
 
       eventSource.addEventListener("baileys-event", (e) => {
         try {

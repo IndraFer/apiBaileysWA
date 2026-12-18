@@ -5,13 +5,10 @@ import { authAllowsSession } from "@/middleware/auth";
 import { SESSION_ID_REGEX } from "@/schemas/session";
 
 /**
- * Middleware to validate that a session exists and is connected.
- * Expects `sessionId` in route params.
- * Validates sessionId format to prevent path traversal attacks.
+ * Check format and scope before looking up a session, regardless of where the
+ * request carries its ID. Call only after the route's authentication middleware.
  */
-export async function sessionValidator(c: Context, next: Next) {
-  const sessionId = c.req.param("sessionId");
-
+export function requireRestSession(c: Context, sessionId: string | undefined) {
   if (!sessionId) {
     return error(c, "Session ID is required", 400);
   }
@@ -35,5 +32,9 @@ export async function sessionValidator(c: Context, next: Next) {
     return error(c, `Session '${sessionId}' not found`, 404);
   }
 
-  return next();
+  return null;
+}
+
+export async function sessionValidator(c: Context, next: Next) {
+  return requireRestSession(c, c.req.param("sessionId")) ?? next();
 }

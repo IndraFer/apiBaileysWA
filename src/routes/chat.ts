@@ -14,7 +14,7 @@ import logger from "@/lib/logger";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { bulkRateLimit, sendRateLimit } from "@/middleware/rateLimit";
-import { sessionValidator } from "@/middleware/sessionValidator";
+import { requireRestSession, sessionValidator } from "@/middleware/sessionValidator";
 import {
   chatModifySchema,
   deleteMessageSchema,
@@ -86,10 +86,12 @@ export async function sendMessageHandler(
  * Static endpoint for third-party integrations. Session ID is provided in body.
  */
 chatRoutes.post("/send", sendRateLimit, async (c) => {
-  const parsed = sendMessageStaticSchema.safeParse(await c.req.json());
+  const parsed = sendMessageStaticSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return error(c, parsed.error.issues[0].message, 400);
 
   const { sessionId, receiver, message, isGroup, quoted } = parsed.data;
+  const denied = requireRestSession(c, sessionId);
+  if (denied) return denied;
 
   try {
     const result = await sendMessageHandler(sessionId, { receiver, message, isGroup, quoted });

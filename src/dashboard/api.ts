@@ -2808,64 +2808,69 @@ dashboardApi.post("/groups/:sessionId/leave-and-delete/:jid", async (c) => {
   }
 });
 
-/**
- * GET /dashboard/api/events/stream
- * SSE endpoint for real-time event monitoring.
- */
-dashboardApi.get("/events/stream", (c) => {
-  const denied = requireCapability(c, "viewChats");
-  if (denied) return denied;
-  const requestedSession = c.req.query("session") || "";
-  if (requestedSession && !hasSessionAccess(c, requestedSession)) {
-    return c.json(
-      { success: false, message: "Forbidden: session is not assigned to your account" },
-      403,
-    );
-  }
+function visibleSessionEvents(c: Context, sessionId = "") {
+  // Evaluate access for each event; a running stream must honor assignment changes.
+  return ({ sessionId: eventSession }: DashboardEvent) =>
+    (!sessionId || sessionId === eventSession) && hasSessionAccess(c, eventSession);
+}
+
+function streamDashboardEvents(c: Context, accepts: (ev: DashboardEvent) => boolean) {
+  c.header("Cache-Control", "no-store");
   return streamSSE(c, async (stream) => {
-    const sessionFilter = requestedSession;
-    const eventFilter = c.req.query("event");
-
     const handler = (ev: DashboardEvent) => {
-      if (sessionFilter && ev.sessionId !== sessionFilter) return;
-      if (getDashboardRole(c) !== "admin" && !hasSessionAccess(c, ev.sessionId)) return;
-      if (eventFilter && !ev.event.includes(eventFilter)) return;
-
-      stream.writeSSE({
+      if (!accepts(ev)) return;
+      void stream.writeSSE({
         event: "baileys-event",
         data: JSON.stringify(ev),
         id: `${ev.timestamp}`,
       });
     };
-
     eventBus.on("baileys-event", handler);
-
-    // Send heartbeat
     const heartbeat = setInterval(() => {
-      stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() });
-    }, 30000);
-
-    // Keep alive until client disconnects
-    stream.onAbort(() => {
-      eventBus.off("baileys-event", handler);
-      clearInterval(heartbeat);
-    });
-
-    // Wait indefinitely (stream stays open)
-    await new Promise(() => {});
+      void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() });
+    }, 30_000);
+    await new Promise<void>((resolve) => stream.onAbort(resolve));
+    clearInterval(heartbeat);
+    eventBus.off("baileys-event", handler);
   });
+}
+
+/** Event Monitor exposes full event payloads only to the monitor role. */
+dashboardApi.get("/events/stream", (c) => {
+  const denied = requireCapability(c, "viewEvents");
+  if (denied) return denied;
+  const sessionId = c.req.query("session") || "";
+  if (sessionId) {
+    const sessionDenied = requireSessionAccess(c, sessionId);
+    if (sessionDenied) return sessionDenied;
+  }
+  const visible = visibleSessionEvents(c, sessionId);
+  const eventFilter = c.req.query("event") || "";
+  return streamDashboardEvents(c, (ev) => ev.event.includes(eventFilter) && visible(ev));
 });
 
-/**
- * GET /dashboard/api/events/recent
- * Get recent events (non-SSE).
- */
-dashboardApi.get("/events/recent", (c) => {
+/** Chat Rooms only needs activity and receipt events from its selected session. */
+dashboardApi.get("/sessions/:sessionId/chat-events", (c) => {
   const denied = requireCapability(c, "viewChats");
   if (denied) return denied;
-  const limit = Number(c.req.query("limit") || 50);
-  const events = eventBus.getRecentEvents(limit);
-  return c.json({ success: true, data: events });
+  const sessionId = c.req.param("sessionId");
+  const sessionDenied = requireSessionAccess(c, sessionId);
+  if (sessionDenied) return sessionDenied;
+  const visible = visibleSessionEvents(c, sessionId);
+  return streamDashboardEvents(
+    c,
+    (ev) =>
+      (ev.event === "presence.update" || ev.event === "message-receipt.update") && visible(ev),
+  );
+});
+
+dashboardApi.get("/events/recent", (c) => {
+  const denied = requireCapability(c, "viewEvents");
+  if (denied) return denied;
+  const requested = Number(c.req.query("limit") || 50);
+  const limit = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 100) : 50;
+  c.header("Cache-Control", "no-store");
+  return c.json({ success: true, data: eventBus.getRecentEvents(limit, visibleSessionEvents(c)) });
 });
 
 /**

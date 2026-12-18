@@ -26,8 +26,8 @@ class EventBus extends EventEmitter {
     return super.emit(eventName, ...args);
   }
 
-  getRecentEvents(limit = 50): DashboardEvent[] {
-    return this.recentEvents.slice(-limit);
+  getRecentEvents(limit = 50, visible: (event: DashboardEvent) => boolean = () => true) {
+    return this.recentEvents.filter(visible).slice(-limit);
   }
 
   clearEvents() {

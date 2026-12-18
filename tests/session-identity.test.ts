@@ -6,13 +6,14 @@ import { BaileysConnection } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
+import eventBus from "@/dashboard/eventBus";
 import * as sessionOwners from "@/dashboard/sessionOwners";
 import chatRoutes from "@/routes/chat";
 import messageRoutes from "@/routes/messages";
 import sessionRoutes from "@/routes/session";
 import * as apiKeys from "@/services/apiKeys";
 
-async function dashboardHeaders(role: "admin" | "manager") {
+async function dashboardHeaders(role: "admin" | "manager" | "assistant") {
   const jwt = await sign(
     { sub: `fixture-${role}`, username: "fixture", role, exp: Math.floor(Date.now() / 1000) + 60 },
     config.dashboard.jwtSecret,
@@ -297,6 +298,103 @@ test("session health accepts the REST key, reports offline, and hides out-of-sco
     status.mockRestore();
     nextRetry.mockRestore();
     saved.mockRestore();
+  }
+});
+
+test("legacy body sends require scope before looking up a session", async () => {
+  const previousEnv = config.env;
+  const previousGlobal = config.auth.globalToken;
+  config.env = "production";
+  config.auth.globalToken = "";
+  const sessionId = "legacy-scope-fixture";
+  const auth = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({
+    id: "legacy-scope-key",
+    label: "fixture",
+    role: "user",
+    sessions: [sessionId],
+  });
+  const exists = spyOn(connectionManager, "hasSession").mockReturnValue(true);
+  const send = spyOn({ send: async () => ({ key: { id: "fixture" } }) }, "send");
+  const conn = spyOn(connectionManager, "getSession").mockReturnValue({
+    sendMessage: send,
+  } as unknown as ReturnType<typeof connectionManager.getSession>);
+  const request = (id: string, headers = { Authorization: "Bearer fixture" }) =>
+    chatRoutes.request(
+      "/send",
+      jsonRequest(headers, { sessionId: id, receiver: "12345@lid", message: { text: "Hello" } }),
+    );
+  try {
+    expect((await request(sessionId, { Authorization: "" })).status).toBe(401);
+    expect((await request("not a session id")).status).toBe(400);
+    expect((await request("other-session")).status).toBe(403);
+    expect(exists).not.toHaveBeenCalled();
+    expect(conn).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect((await request(sessionId)).status).toBe(200);
+    expect(conn).toHaveBeenCalledWith(sessionId);
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    config.env = previousEnv;
+    config.auth.globalToken = previousGlobal;
+    auth.mockRestore();
+    exists.mockRestore();
+    conn.mockRestore();
+    send.mockRestore();
+  }
+});
+
+test("event snapshots and streams enforce session and capability boundaries", async () => {
+  const owned = "event-owned-session";
+  const other = "event-other-session";
+  const owner = spyOn(sessionOwners, "getSessionOwner").mockImplementation((id) =>
+    id === owned ? "fixture-manager" : "",
+  );
+  const manager = await dashboardHeaders("manager");
+  const admin = await dashboardHeaders("admin");
+  const assistant = await dashboardHeaders("assistant");
+  const emit = (sessionId: string, event: string, data: unknown) =>
+    eventBus.emit("baileys-event", { sessionId, event, data, timestamp: 0 });
+  try {
+    eventBus.clearEvents();
+    emit(owned, "messages.upsert", { marker: "own" });
+    emit(other, "messages.upsert", { marker: "other" });
+    const recent = (headers: HeadersInit) =>
+      dashboardApi.request("/events/recent?limit=1", { headers });
+    expect((await recent(assistant)).status).toBe(403);
+    expect(
+      (await (await recent(manager)).json()).data.map(
+        (entry: { sessionId: string }) => entry.sessionId,
+      ),
+    ).toEqual([owned]);
+    expect(
+      (await (await recent(admin)).json()).data.map(
+        (entry: { sessionId: string }) => entry.sessionId,
+      ),
+    ).toEqual([other]);
+    expect((await dashboardApi.request("/events/stream", { headers: assistant })).status).toBe(403);
+    expect(
+      (await dashboardApi.request(`/sessions/${other}/chat-events`, { headers: manager })).status,
+    ).toBe(403);
+    owner.mockImplementation((id) => (id === owned ? "fixture-assistant" : ""));
+    const stream = await dashboardApi.request(`/sessions/${owned}/chat-events`, {
+      headers: assistant,
+    });
+    expect(stream.status).toBe(200);
+    const reader = stream.body!.getReader();
+    try {
+      emit(owned, "messages.upsert", { marker: "not-for-chat-stream" });
+      emit(other, "presence.update", { marker: "other-session" });
+      emit(owned, "presence.update", { marker: "visible-presence" });
+      const first = new TextDecoder().decode((await reader.read()).value);
+      expect(first).toContain("visible-presence");
+      expect(first).not.toContain("not-for-chat-stream");
+      expect(first).not.toContain("other-session");
+    } finally {
+      await reader.cancel();
+    }
+  } finally {
+    eventBus.clearEvents();
+    owner.mockRestore();
   }
 });
 
