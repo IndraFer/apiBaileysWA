@@ -63,7 +63,7 @@
           <div class="toolbar-spacer"></div>
           <button class="btn btn-outline btn-sm" id="btn-refresh-sessions">↻ Refresh</button>
         </div>
-        <div id="sessions-list"><div class="skeleton skeleton-card w-full u-h-200"></div></div>`,
+        <div id="sessions-list" class="record-list"><div class="skeleton skeleton-card w-full u-h-200"></div></div>`,
       );
 
       document
@@ -114,32 +114,32 @@
 
       UI.setHtml(
         el,
-        `<div class="table-wrapper"><table>
-        <thead><tr><th>Session Name</th><th>Status</th><th>Phone</th>${isAdmin ? "<th>Assigned</th><th>Owner</th>" : ""}<th>Actions</th></tr></thead>
-        <tbody>${sessions
+        `<div class="table-wrapper record-table-shell"><table class="record-table" role="table" aria-label="Sessions">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Session Name</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Phone</th>${isAdmin ? '<th role="columnheader" scope="col">Assigned</th><th role="columnheader" scope="col">Owner</th>' : ""}<th role="columnheader" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">${sessions
           .map(
             (s) => `
-          <tr data-session-label="${escapeHtml(UI.sessionLabel(s, sessions))}">
-            <td><strong>${escapeHtml(UI.sessionLabel(s, sessions))}</strong></td>
-            <td>${
+          <tr role="row" data-session-label="${escapeHtml(UI.sessionLabel(s, sessions))}">
+            <td role="cell" class="record-title"><strong>${escapeHtml(UI.sessionLabel(s, sessions))}</strong></td>
+            <td role="cell" class="record-status">${
               s.connected
                 ? '<span class="badge badge-success"><span class="badge-dot pulse"></span>CONNECTED</span>'
                 : s.paired === false
                   ? '<span class="badge badge-warning"><span class="badge-dot"></span>NOT PAIRED</span>'
                   : '<span class="badge badge-danger"><span class="badge-dot"></span>DISCONNECTED</span>'
             }</td>
-            <td class="text-muted">${escapeHtml(s.user?.id || s.phone || "—")}</td>
+            <td role="cell" class="text-muted"><span class="record-label" aria-hidden="true">Phone</span>${escapeHtml(s.user?.id || s.phone || "—")}</td>
             ${
               isAdmin
-                ? `<td>${
+                ? `<td role="cell"><span class="record-label" aria-hidden="true">Assigned</span>${
                     Number(s.assignedCount || 0) > 0
                       ? `<span class="badge badge-info" title="${Number(s.assignedCount)} support account(s) with read access">${Number(s.assignedCount)} ${Number(s.assignedCount) === 1 ? "support" : "supports"}</span>`
                       : '<span class="text-muted">—</span>'
                   }</td>
-                   <td class="text-muted">${escapeHtml(ownerName(s.ownerId))}</td>`
+                   <td role="cell" class="text-muted"><span class="record-label" aria-hidden="true">Owner</span>${escapeHtml(ownerName(s.ownerId))}</td>`
                 : ""
             }
-            <td class="flex gap-1">
+            <td role="cell" class="record-action-cell"><div class="record-actions">
               ${
                 !s.connected && s.paired === false
                   ? `<button class="btn btn-primary btn-sm" data-action="pair" data-session-id="${escapeHtml(s.sessionId || s.id)}">Pair</button>`
@@ -149,7 +149,7 @@
               }
 							<button class="btn btn-outline btn-sm" data-action="settings" data-session-id="${escapeHtml(s.sessionId || s.id)}">Settings</button>
               ${canDeleteSession(s) ? `<button class="btn btn-danger btn-sm" data-action="delete" data-session-id="${escapeHtml(s.sessionId || s.id)}">Delete</button>` : ""}
-            </td>
+            </div></td>
           </tr>`,
           )
           .join("")}

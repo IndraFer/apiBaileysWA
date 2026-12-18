@@ -184,7 +184,7 @@
       if (label) label.textContent = `Page ${state.page} of ${totalPages}`;
 
       const button = (label, page, options = {}) =>
-        `<button type="button" class="memory-page-btn${options.active ? " is-active" : ""}" data-page="${page}" ${
+        `<button type="button" class="memory-page-btn${options.active ? " is-active" : ""}" data-page="${page}" ${options.active ? 'aria-current="page"' : ""} ${
           options.disabled ? "disabled" : ""
         }>${label}</button>`;
 
@@ -240,9 +240,9 @@
 
             return `<div class="memory-block">
               <div class="memory-block-head">
-                <div>
+                <div class="memory-block-title">
                   <span class="badge ${kind.tone}">${kind.text}</span>
-                  <strong class="u-ml-05">${escapeHtml(targetLabel(item))}</strong>
+                  <strong>${escapeHtml(targetLabel(item))}</strong>
                 </div>
                 <span class="text-muted text-xs">${item.messages} summarised · ${new Date(item.updatedAt).toLocaleString()}</span>
               </div>

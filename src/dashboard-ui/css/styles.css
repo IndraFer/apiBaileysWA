@@ -902,6 +902,131 @@ tr:hover td {
   background: var(--bg-card-hover);
 }
 
+.record-label {
+  display: none;
+}
+
+.record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.record-list {
+  container: records / inline-size;
+}
+
+.record-table td {
+  overflow-wrap: anywhere;
+}
+
+.log-filters,
+:has(> .log-filters) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.log-filters select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@container records (max-width: 44rem) {
+  .record-table,
+  .record-table > tbody {
+    display: block;
+  }
+
+  /* Keep column names available to assistive technology. */
+  .record-table > thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    clip-path: inset(50%);
+    overflow: clip;
+    white-space: nowrap;
+  }
+
+  .record-table-shell {
+    border: 0;
+    overflow: visible;
+  }
+
+  .record-table > tbody > tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: baseline;
+    gap: 0.6rem 0.8rem;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+  }
+
+  .record-table > tbody > tr + tr {
+    margin-block-start: 0.5rem;
+  }
+
+  .record-table > tbody > tr > td {
+    display: block;
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow-wrap: anywhere;
+  }
+
+  .record-table > tbody > tr > .record-title {
+    font-size: 0.95rem;
+  }
+
+  .record-status {
+    justify-self: end;
+  }
+
+  .record-status .badge {
+    max-inline-size: 100%;
+  }
+
+  .record-label {
+    display: block;
+    margin-block-end: 0.1rem;
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .record-table > tbody > tr > :is(.record-wide, .record-action-cell, td:only-child) {
+    grid-column: 1 / -1;
+  }
+
+  .record-table > tbody > tr > .record-action-cell {
+    padding-block-start: 0.35rem;
+    border-block-start: 1px solid var(--border);
+  }
+
+  .record-actions .btn {
+    min-block-size: 44px;
+  }
+}
+
+@media (max-width: 560px) {
+  .log-filters {
+    inline-size: 100%;
+  }
+
+  .log-filters select:first-child {
+    inline-size: 100%;
+  }
+
+  .log-filters :is(select, .btn) {
+    min-block-size: 44px;
+  }
+}
+
 /* ── Status Badges ────────────────────────────────── */
 .badge {
   display: inline-flex;
@@ -1870,6 +1995,7 @@ details[open] > summary::before {
 .chatrooms-main {
   display: flex;
   flex-direction: column;
+  min-inline-size: 0;
   min-height: 0;
   background: var(--bg-primary);
 }
@@ -1882,6 +2008,10 @@ details[open] > summary::before {
   border-bottom: 1px solid var(--border);
   background: var(--bg-secondary);
   gap: 0.75rem;
+}
+
+.chatroom-back {
+  display: none;
 }
 
 .chatroom-header h3 {
@@ -2524,11 +2654,15 @@ details[open] > summary::before {
 
 /* ── Responsive ───────────────────────────────────── */
 @media (max-width: 768px) {
+  .dashboard,
+  .sidebar {
+    block-size: 100dvh;
+  }
+
   .sidebar {
     position: fixed;
     left: 0;
     top: 0;
-    height: 100vh;
     transform: translateX(-100%);
   }
   .sidebar.open {
@@ -2549,34 +2683,112 @@ details[open] > summary::before {
     max-width: none;
   }
 
+  .toast-container {
+    inset-inline: 0.5rem;
+    align-items: flex-end;
+    pointer-events: none;
+  }
+
+  .toast-container .toast {
+    min-inline-size: 0;
+    max-inline-size: min(100%, 25rem);
+    overflow-wrap: anywhere;
+  }
+
   .chatrooms-page {
-    height: auto;
-    min-height: 0;
+    block-size: 100%;
+    min-block-size: 0;
+    gap: 0.65rem;
   }
 
   .chatrooms-layout {
-    grid-template-columns: 1fr;
-    height: calc(100vh - 230px);
-  }
-
-  .chatrooms-toolbar {
-    flex-wrap: wrap;
-    overflow-x: visible;
-  }
-
-  .chatrooms-polling-controls {
-    grid-template-columns: 1fr;
-    max-width: none;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    min-block-size: 12rem;
   }
 
   .chatrooms-sidebar {
-    max-height: 240px;
-    border-right: none;
-    border-bottom: 1px solid var(--border);
+    border-inline-end: 0;
   }
 
-  .msg-bubble {
-    max-width: 86%;
+  .chatrooms-page:not(.is-conversation-open) .chatrooms-main,
+  .chatrooms-page.is-conversation-open > :is(.chatrooms-toolbar, .chatrooms-polling-panel-row),
+  .chatrooms-page.is-conversation-open .chatrooms-sidebar {
+    display: none;
+  }
+
+  .chatrooms-page.is-conversation-open .chatrooms-layout {
+    min-block-size: 16rem;
+  }
+
+  .chatrooms-page .chatrooms-toolbar,
+  .chatrooms-page .chatrooms-toolbar-controls {
+    gap: 0.55rem;
+  }
+
+  .chatrooms-page :is(.chatrooms-session-group, .chatrooms-search-group) {
+    flex: 1 1 12rem;
+    min-inline-size: 0;
+  }
+
+  .chatrooms-page .chatrooms-toolbar-controls {
+    flex: 1 1 100%;
+  }
+
+  .chatrooms-page .chatrooms-toolbar-actions {
+    flex: 1 1 auto;
+    justify-content: space-between;
+  }
+
+  .chatrooms-page :is(.chatrooms-mode-btn, .chatrooms-toolbar .btn) {
+    min-block-size: 44px;
+  }
+
+  .chatrooms-page .chatrooms-mode-toggle {
+    block-size: auto;
+  }
+
+  .chatrooms-page .chatrooms-polling-inputs input {
+    min-inline-size: 0;
+  }
+
+  .chatrooms-page .chatrooms-polling-panel.is-open {
+    max-block-size: none;
+  }
+
+  .chatrooms-page .chatroom-header {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .chatrooms-page .chatroom-header-actions {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+    margin-inline-start: 0;
+  }
+
+  .chatrooms-page :is(.chatroom-header .btn, .chatroom-input .btn) {
+    min-block-size: 44px;
+  }
+
+  .chatrooms-page .chatroom-back {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    min-inline-size: 44px;
+  }
+
+  .chatrooms-page :is(.chatroom-messages, .chatroom-input) {
+    padding: 0.5rem;
+  }
+
+  .chatrooms-page .chatroom-input input {
+    font-size: 1rem;
+  }
+
+  .chatrooms-page .msg-bubble {
+    max-inline-size: 90%;
   }
 }
 
@@ -2715,6 +2927,25 @@ details[open] > summary::before {
 .chatroom-kebab:focus-visible {
   opacity: 1;
   pointer-events: auto;
+}
+
+@media (max-width: 768px) {
+  .chatroom-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .chatroom-kebab {
+    position: static;
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    font-size: 1.15rem;
+  }
 }
 
 .chat-action-menu {
@@ -3081,17 +3312,13 @@ details[open] > summary::before {
 }
 
 .webhook-form-actions,
-.webhook-log-actions,
-.card-header:has(.webhook-log-actions) {
+.webhook-session-heading > div {
   flex-wrap: wrap;
 }
 
-.card-header:has(.webhook-log-actions) {
-  gap: 0.5rem;
-}
-
-#webhook-log-session {
-  max-inline-size: 100%;
+.webhook-session-heading strong {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Assistant memory viewer (read-only). */
@@ -3130,6 +3357,43 @@ details[open] > summary::before {
   margin-top: 0.35rem;
   font-size: 0.8rem;
   color: var(--text-secondary);
+}
+
+@media (max-width: 720px) {
+  #memory-results {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  #memory-results .memory-block {
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  #memory-results .memory-block-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.3rem;
+  }
+
+  #memory-results .memory-block-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.35rem;
+  }
+
+  .memory-page-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
+.memory-block-title strong {
+  margin-inline-start: 0.25rem;
 }
 
 /* Memory page pager. */

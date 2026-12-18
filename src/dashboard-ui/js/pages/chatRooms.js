@@ -2,6 +2,7 @@
 (() => {
   let selectedSessionId = "";
   let selectedJid = "";
+  const compactChat = window.matchMedia("(max-width: 768px)");
   let selectedMode = "personal";
   let chatCache = [];
   let roomState = {};
@@ -736,7 +737,7 @@
 
     if (action === "reload") {
       selectedJid = jid;
-      await page.loadConversation(jid, false);
+      await page.loadConversation(jid, false, true);
       await page.loadChatList(false);
       return;
     }
@@ -807,11 +808,7 @@
       Toast.success("Left and deleted the group");
       if (jid === selectedJid) {
         stopAudio();
-        selectedJid = "";
-        UI.setHtml(
-          document.getElementById("chatroom-messages"),
-          '<div class="chatrooms-empty">Group left and deleted.</div>',
-        );
+        page.backToChatList();
       }
       await page.loadChatList(true, true);
       return;
@@ -852,11 +849,7 @@
 
     Toast.success("Chat deleted on WhatsApp and in the dashboard");
     if (jid === selectedJid) {
-      selectedJid = "";
-      UI.setHtml(
-        document.getElementById("chatroom-messages"),
-        '<div class="chatrooms-empty">Chat deleted.</div>',
-      );
+      page.backToChatList();
     }
     await page.loadChatList(false);
   }
@@ -1146,6 +1139,7 @@
           stopAudio();
           selectedMode = btn.dataset.mode;
           selectedJid = "";
+          btn.closest(".chatrooms-page")?.classList.remove("is-conversation-open");
           document.querySelectorAll(".chatrooms-mode-btn").forEach((b) => {
             b.classList.remove("active");
           });
@@ -1165,6 +1159,7 @@
         seenHandovers.clear();
         window.App?.setSelectedSessionId?.(selectedSessionId);
         selectedJid = "";
+        sessionSelect.closest(".chatrooms-page")?.classList.remove("is-conversation-open");
         const currentSession = latestSessions.find(
           (s) => (s.sessionId || s.id) === selectedSessionId,
         );
@@ -1585,10 +1580,12 @@
               ? '<div class="chatrooms-empty">No groups found for this session.</div>'
               : '<div class="chatrooms-empty">No 1-on-1 chat found in store yet.</div>',
         );
-        UI.setHtml(
-          document.getElementById("chatrooms-main"),
-          '<div class="chatrooms-empty">Send or receive at least one message to populate rooms.</div>',
-        );
+        if (!selectedJid || !compactChat.matches) {
+          UI.setHtml(
+            document.getElementById("chatrooms-main"),
+            '<div class="chatrooms-empty">Send or receive at least one message to populate rooms.</div>',
+          );
+        }
         return;
       }
 
@@ -1636,7 +1633,7 @@
                 </div>
                 ${unread > 0 ? `<span class="chatroom-unread">${unread}</span>` : ""}
               </button>
-              <button class="chatroom-kebab chat-menu-trigger" type="button" data-jid="${jid}" title="Chat actions">⋯</button>
+              <button class="chatroom-kebab chat-menu-trigger" type="button" data-jid="${escapeHtml(jid)}" aria-label="Actions for ${name}" title="Chat actions">⋯</button>
             </div>`;
           })
           .join(""),
@@ -1660,10 +1657,13 @@
             b.classList.remove("active");
           });
           btn.classList.add("active");
-          await this.loadConversation(selectedJid);
+          await this.loadConversation(selectedJid, true, true);
         });
       });
 
+      // A phone opens the inbox first. List refreshes must not select or mark
+      // another room read behind the user's back.
+      if (compactChat.matches) return;
       if (!selectedJid || !filtered.some((chat) => chat.id === selectedJid)) {
         selectedJid = filtered[0].id;
         await this.loadConversation(selectedJid);
@@ -2341,7 +2341,28 @@
       });
     },
 
-    async loadConversation(jid, showToastOnError = true) {
+    backToChatList() {
+      const jid = selectedJid;
+      closeChatMenu();
+      stopAudio();
+      void this.pauseOutgoingTypingPresence();
+      selectedJid = "";
+      document.querySelector(".chatrooms-page")?.classList.remove("is-conversation-open");
+      const main = document.getElementById("chatrooms-main");
+      if (main) {
+        UI.setHtml(main, '<div class="chatrooms-empty">Select a chat to view messages.</div>');
+      }
+      const activeRow = document.querySelector(".chatroom-item.active");
+      activeRow?.classList.remove("active");
+      if (compactChat.matches) {
+        const row = [...document.querySelectorAll(".chatroom-item")].find(
+          (button) => button.dataset.jid === jid,
+        );
+        (row || document.getElementById("chatrooms-search"))?.focus({ preventScroll: true });
+      }
+    },
+
+    async loadConversation(jid, showToastOnError = true, revealConversation = false) {
       const roomSession = selectedSessionId;
       if (!roomSession || !jid) return;
       stopAudio();
@@ -2358,6 +2379,9 @@
         main,
         `
         <div class="chatroom-header">
+          <button class="btn btn-outline btn-icon chatroom-back" id="chatroom-back" type="button" aria-label="Back to Chats">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 6-6 6 6 6"/></svg>
+          </button>
           ${Avatar.markup({ sessionId: selectedSessionId, jid, name: jidLabel, size: "lg" })}
           <div>
             <h3>${escapeHtml(jidLabel)}</h3>
@@ -2375,10 +2399,17 @@
         </div>
         <div class="chatroom-messages" id="chatroom-messages"><div class="chatrooms-empty">Loading messages...</div></div>
         <form class="chatroom-input" id="chatroom-send-form">
-          <input type="text" id="chatroom-text" placeholder="Type a message for this room..." autocomplete="off" maxlength="2000" />
+          <input type="text" id="chatroom-text" aria-label="Message" placeholder="Type a message for this room..." autocomplete="off" maxlength="2000" />
           <button class="btn btn-primary" type="submit">Send</button>
         </form>`,
       );
+
+      const back = document.getElementById("chatroom-back");
+      back?.addEventListener("click", () => this.backToChatList());
+      if (revealConversation) {
+        main.closest(".chatrooms-page")?.classList.add("is-conversation-open");
+        if (compactChat.matches) back?.focus({ preventScroll: true });
+      }
 
       Avatar.hydrate(main);
       if (!isGroupMode) void this.loadContactStatus(jid);
@@ -2423,52 +2454,43 @@
         const text = rawText.trim();
         if (!text || isSending) return;
 
-        await this.pauseOutgoingTypingPresence();
-
-        // Clear input immediately
+        // Back or a session change must not redirect a submitted message.
+        const isCurrentComposer = () => input.isConnected && isCurrentRoom(roomSession, jid);
         input.value = "";
         draftByJid.set(jid, "");
-
-        // Mark as sending to prevent overlapping requests
         isSending = true;
-
-        // Pause polling to prevent interference
         this.stopPolling();
 
         try {
-          await this.markRoomAsRead(jid, false);
-          const pendingId = this.appendOutgoingMessage(text);
+          await this.pauseOutgoingTypingPresence();
+          if (isCurrentComposer()) await this.markRoomAsRead(jid, false);
+          const pendingId = isCurrentComposer() ? this.appendOutgoingMessage(text) : null;
 
-          const receiver = selectedMode === "groups" ? jid : jid.replace(/@s\.whatsapp\.net$/, "");
+          const receiver = isGroupMode ? jid : jid.replace(/@s\.whatsapp\.net$/, "");
           const sendResult = await API.post(
-            `/sessions/${encodeURIComponent(selectedSessionId)}/chats/send-text`,
-            {
-              receiver,
-              text,
-              isGroup: selectedMode === "groups",
-            },
+            `/sessions/${encodeURIComponent(roomSession)}/chats/send-text`,
+            { receiver, text, isGroup: isGroupMode },
           );
 
           if (!sendResult.success) {
             Toast.error(sendResult.message || "Failed to send message");
-            this.removePendingBubble(pendingId);
-            this.appendFailedOutgoingMessage(jid, text);
-            // Keep previous draft if sending failed.
-            draftByJid.set(jid, rawText);
-            input.value = rawText;
-            await this.refreshCurrentConversation(false);
+            if (!draftByJid.get(jid)) draftByJid.set(jid, rawText);
+            if (isCurrentComposer()) {
+              this.removePendingBubble(pendingId);
+              this.appendFailedOutgoingMessage(jid, text);
+              input.value = draftByJid.get(jid);
+              await this.refreshCurrentConversation(false);
+            }
             return;
           }
 
+          if (!isCurrentComposer()) return;
           this.markPendingBubbleSent(pendingId, sendResult?.data?.messageTimestamp);
-
           await this.loadChatList(false);
 
-          // Wait a bit for socket to process message in store
+          // Wait for the socket store before replacing the temporary bubble.
           await new Promise((resolve) => setTimeout(resolve, 1200));
-
-          // Refresh stored messages in background to replace temporary bubble
-          await this.refreshCurrentConversation(false);
+          if (isCurrentComposer()) await this.refreshCurrentConversation(false);
         } finally {
           // Resume polling
           isSending = false;
@@ -2676,8 +2698,9 @@
 
       const searchInput = document.getElementById("chatrooms-search");
       await this.renderChatListFromCache((searchInput?.value || "").trim().toLowerCase());
-      await this.loadConversation(roomJid);
-      await this.markRoomAsRead(roomJid, false, true);
+      const roomSession = selectedSessionId;
+      await this.loadConversation(roomJid, true, true);
+      if (isCurrentRoom(roomSession, roomJid)) await this.markRoomAsRead(roomJid, false, true);
     },
 
     async refreshCurrentConversation(showToastOnError = false) {

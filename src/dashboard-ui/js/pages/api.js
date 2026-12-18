@@ -104,6 +104,16 @@
     );
   }
 
+  function recordRows(columns, rows) {
+    return `<thead role="rowgroup"><tr role="row">${columns
+      .map((label) => `<th role="columnheader" scope="col">${label}</th>`)
+      .join("")}</tr></thead><tbody role="rowgroup">${rows}</tbody>`;
+  }
+
+  function recordCell(label, content, classes = "") {
+    return `<td role="cell" class="${classes}">${label ? `<span class="record-label" aria-hidden="true">${label}</span>` : ""}${content}</td>`;
+  }
+
   async function loadKeys() {
     const table = document.getElementById("api-keys-table");
     if (!table) return;
@@ -130,22 +140,26 @@
     const rows = state.keys
       .map(
         (key) => `
-        <tr>
-          <td><strong>${esc(key.label)}</strong><div class="text-muted text-xs font-mono">ID: ${esc(key.id)}</div><div class="text-muted text-xs font-mono">Key prefix: ${key.tokenPrefix ? `${esc(key.tokenPrefix)}…` : "unavailable (legacy key)"}</div></td>
-          <td class="text-sm">${esc(scopeLabel(key.sessions))}</td>
-          <td class="text-muted text-sm">${formatTime(key.createdAt)}</td>
-          <td class="text-muted text-sm">${formatTime(key.lastUsedAt)}</td>
-          <td class="u-text-right">
+        <tr role="row">
+          ${recordCell("", `<strong>${esc(key.label)}</strong><div class="text-muted text-xs font-mono">ID: ${esc(key.id)}</div><div class="text-muted text-xs font-mono">Key prefix: ${key.tokenPrefix ? `${esc(key.tokenPrefix)}…` : "unavailable (legacy key)"}</div>`, "record-title record-wide")}
+          ${recordCell("Session", esc(scopeLabel(key.sessions)), "text-sm record-wide")}
+          ${recordCell("Created", formatTime(key.createdAt), "text-muted text-sm")}
+          ${recordCell("Last Used", formatTime(key.lastUsedAt), "text-muted text-sm")}
+          ${recordCell(
+            "",
+            `<div class="record-actions">
             ${key.sessions?.length === 1 && key.sessions[0] !== "*" ? '<button class="btn btn-outline btn-sm btn-key-snippet">Snippet</button>' : ""}
             <button class="btn btn-danger btn-sm" data-revoke-key="${esc(key.id)}">Revoke</button>
-          </td>
+          </div>`,
+            "record-action-cell",
+          )}
         </tr>`,
       )
       .join("");
 
     window.UI.setHtml(
       table,
-      `<tr><th>Label</th><th>Session</th><th>Created</th><th>Last used</th><th class="u-text-right">Actions</th></tr>${rows}`,
+      recordRows(["Label", "Session", "Created", "Last Used", "Actions"], rows),
     );
 
     table.querySelectorAll(".btn-key-snippet").forEach((button) => {
@@ -196,22 +210,22 @@
     const rows = state.logs
       .map(
         (entry) => `
-        <tr>
-          <td class="text-muted text-xs">${formatTime(entry.timestamp)}</td>
-          <td class="text-sm">${esc(entry.keyLabel || "—")}<div class="text-muted text-xs font-mono">${esc(entry.keyId || "")}</div></td>
-          <td class="text-sm">${esc(entry.session ? scopeLabel([entry.session]) : "—")}</td>
-          <td class="text-sm font-mono">${esc(entry.receiver || "—")}</td>
-          <td class="text-sm">${esc(entry.type || "—")}</td>
-          <td>${statusBadge(entry.status)}</td>
-          <td class="text-muted text-sm">${esc(entry.latencyMs)} ms</td>
-          <td class="text-muted text-xs font-mono">${esc(entry.ip || "—")}</td>
+        <tr role="row">
+          ${recordCell("Time", formatTime(entry.timestamp), "text-muted text-xs")}
+          ${recordCell("Key", `${esc(entry.keyLabel || "—")}<div class="text-muted text-xs font-mono">${esc(entry.keyId || "")}</div>`, "text-sm")}
+          ${recordCell("Session", esc(entry.session ? scopeLabel([entry.session]) : "—"), "text-sm")}
+          ${recordCell("Receiver", esc(entry.receiver || "—"), "text-sm font-mono")}
+          ${recordCell("Type", esc(entry.type || "—"), "text-sm")}
+          ${recordCell("Status", statusBadge(entry.status))}
+          ${recordCell("Latency", `${esc(entry.latencyMs)} ms`, "text-muted text-sm")}
+          ${recordCell("IP", esc(entry.ip || "—"), "text-muted text-xs font-mono")}
         </tr>`,
       )
       .join("");
 
     window.UI.setHtml(
       table,
-      `<tr><th>Time</th><th>Key</th><th>Session</th><th>Receiver</th><th>Type</th><th>Status</th><th>Latency</th><th>IP</th></tr>${rows}`,
+      recordRows(["Time", "Key", "Session", "Receiver", "Type", "Status", "Latency", "IP"], rows),
     );
   }
 
@@ -445,15 +459,15 @@
             <h3 class="u-mt-0">Keys</h3>
             <button class="btn btn-outline btn-sm" id="btn-refresh-keys">Refresh</button>
           </div>
-          <div class="table-wrapper"><table id="api-keys-table"></table></div>
+          <div class="record-list"><div class="table-wrapper record-table-shell"><table class="record-table" role="table" aria-label="API Keys" id="api-keys-table"></table></div></div>
         </div>
 
         <div class="card">
           <div class="u-between-center u-mb-075">
             <h3 class="u-mt-0">Request Log</h3>
-            <div class="flex gap-1">
+            <div class="log-filters">
               <select id="log-filter-session" class="input input-sm" aria-label="Filter by Session"></select>
-              <select id="log-filter-status" class="input input-sm">
+              <select id="log-filter-status" class="input input-sm" aria-label="Filter by Status">
                 <option value="">all status</option>
                 <option value="200">200</option>
                 <option value="400">400</option>
@@ -465,7 +479,7 @@
               <button class="btn btn-outline btn-sm" id="btn-refresh-logs">Refresh</button>
             </div>
           </div>
-          <div class="table-wrapper"><table id="api-logs-table"></table></div>
+          <div class="record-list"><div class="table-wrapper record-table-shell"><table class="record-table" role="table" aria-label="API Call Logs" id="api-logs-table"></table></div></div>
           <p class="text-muted text-xs u-mt-05">Bodies are not stored unless AUDIT_LOG_BODY=true; tokens never appear in the log.</p>
         </div>
       `,

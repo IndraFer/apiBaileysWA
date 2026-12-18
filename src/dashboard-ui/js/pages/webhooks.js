@@ -261,7 +261,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
         <div class="card">
           <div class="card-header">
             <h3>Webhook Delivery Logs</h3>
-            <div class="webhook-log-actions flex gap-1">
+            <div class="webhook-log-actions log-filters">
               <select id="webhook-log-session" class="input input-sm" title="Filter logs by session">
                 <option value="">All sessions</option>
                 ${sessions
@@ -388,7 +388,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
           : ALL_EVENTS;
       return `
         <div class="card mb-1 u-bg-input">
-          <div class="flex items-center justify-between mb-1">
+          <div class="webhook-session-heading flex items-center justify-between mb-1">
             <div class="flex items-center gap-1">
               <strong>${escapeHtml(UI.sessionLabel(session, webhookSessions))}</strong>
               ${
@@ -535,9 +535,9 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
       const sessionsById = new Map(
         webhookSessions.map((session) => [session.sessionId || session.id, session]),
       );
-      return `<div class="table-wrapper"><table>
-        <thead><tr><th>Time</th><th>Session</th><th>Event</th><th>Status</th><th>Latency</th><th>Info</th></tr></thead>
-        <tbody>${logs
+      return `<div class="record-list"><div class="table-wrapper record-table-shell"><table class="record-table" role="table" aria-label="Webhook Delivery Logs">
+        <thead role="rowgroup"><tr role="row">${["Time", "Session", "Event", "Status", "Latency", "Info"].map((label) => `<th role="columnheader" scope="col">${label}</th>`).join("")}</tr></thead>
+        <tbody role="rowgroup">${logs
           .map((log) => {
             const statusClass =
               log.status === "success" || log.status === "test-success"
@@ -553,17 +553,17 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
             const name = session
               ? UI.sessionLabel(session, webhookSessions)
               : "Unavailable Session";
-            return `<tr>
-              <td>${new Date(log.timestamp).toLocaleTimeString()}</td>
-              <td>${escapeHtml(name)}</td>
-              <td class="font-mono text-xs">${escapeHtml(log.event)}</td>
-              <td><span class="badge ${statusClass} webhook-status-badge" title="${escapeHtml(log.status)}">${statusLabel}</span></td>
-              <td class="text-xs text-muted webhook-latency">${latencyLabel}</td>
-              <td class="text-xs text-muted">${log.httpStatus ? `HTTP ${log.httpStatus}` : ""} ${escapeHtml(log.error || "")}</td>
+            return `<tr role="row">
+              <td role="cell"><span class="record-label" aria-hidden="true">Time</span>${new Date(log.timestamp).toLocaleTimeString()}</td>
+              <td role="cell"><span class="record-label" aria-hidden="true">Session</span>${escapeHtml(name)}</td>
+              <td role="cell" class="font-mono text-xs"><span class="record-label" aria-hidden="true">Event</span>${escapeHtml(log.event)}</td>
+              <td role="cell"><span class="record-label" aria-hidden="true">Status</span><span class="badge ${statusClass} webhook-status-badge" title="${escapeHtml(log.status)}">${escapeHtml(statusLabel)}</span></td>
+              <td role="cell" class="text-xs text-muted webhook-latency"><span class="record-label" aria-hidden="true">Latency</span>${latencyLabel}</td>
+              <td role="cell" class="text-xs text-muted record-wide"><span class="record-label" aria-hidden="true">Info</span>${log.httpStatus ? `HTTP ${log.httpStatus}` : ""} ${escapeHtml(log.error || "") || (log.httpStatus ? "" : "—")}</td>
             </tr>`;
           })
           .join("")}
-        </tbody></table></div>`;
+        </tbody></table></div></div>`;
     },
 
     async refreshLogs() {
