@@ -2052,11 +2052,19 @@ file-based state: session auth, session snapshots, `data/ai-memory/`,
   is listed in the manifest as `unreadable` instead of disappearing silently.
 - **The archive therefore holds plaintext secrets** (provider keys, webhook
   secrets). Treat it like an `.env` file and delete it after restoring.
-- **Collisions**: `skip` (default) leaves existing sessions alone; `replace`
-  overwrites them and is refused while that session is connected. A connected
-  session is never overwritten.
-- **No restart needed**: imported sessions are loaded after the restore, and
-  replaced ones are recreated from the restored auth state.
+- **Collisions**: `skip` (default) leaves existing session files alone. `replace`
+  overwrites matching files for inactive sessions. Sessions managed by a running
+  connection (including pairing and reconnecting) are skipped, not stopped or
+  logged out. For a full migration, restore to a separate installation and keep
+  the original instance off before the restored WhatsApp sessions connect.
+- **Validation before publish**: restore streams entries to private staging and
+  checks size limits, integrity, and portable metadata before publishing any
+  restored files. Allow disk space for the expanded archive (up to 1.5 GB).
+  Publication replaces each file atomically and attempts rollback on a write
+  error; it is not an all-files transaction if the process or host crashes.
+- **No restart needed**: the gateway attempts to load imported and replaced
+  sessions after publishing. Check `failedToLoad` for any session that could not
+  be loaded; this does not undo the restored files.
 - **One credential set belongs to one running instance.** Copying a session to a
   second machine and running both means two processes sharing one linked-device
   identity; pair the second number separately instead.

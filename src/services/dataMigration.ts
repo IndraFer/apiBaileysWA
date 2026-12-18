@@ -15,14 +15,15 @@
  * WhatsApp auth under sessions/md_<id>/ is Baileys' own format and is not bound
  * to CONFIG_ENC_KEY, so it moves as-is.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
-import { unzipSync, zipSync } from "fflate";
+import { join } from "node:path";
+import { zipSync } from "fflate";
 import { decodeMetadataSecrets, encodeMetadataSecrets } from "@/baileys/authState/metadataSecrets";
 import logger from "@/lib/logger";
 import { decryptSecret, encryptSecret } from "@/lib/secretBox";
-import { errorToString } from "@/utils/validation";
+import { isValidSessionId } from "@/lib/sessionId";
+import { restoreZip } from "@/services/backupRestore";
 
 const ROOT = process.cwd();
 const SESSIONS_DIR = join(ROOT, "sessions");
@@ -32,7 +33,7 @@ const MEDIA_DIR = join(ROOT, "media");
 const API_KEYS_FILE = join(DATA_DIR, "api-keys.json");
 
 const MANIFEST_PATH = "manifest.json";
-const ALLOWED_PREFIXES = ["sessions/", "data/ai-memory/", "media/"];
+const ALLOWED_PREFIXES = ["data/ai-memory/", "media/"];
 const ALLOWED_FILES = ["data/api-keys.json", MANIFEST_PATH];
 
 /** Hard limits so one archive cannot exhaust memory or the disk. */
@@ -85,14 +86,22 @@ function appVersion(): string {
 
 function isSafeEntry(name: string): boolean {
   if (!name || name.startsWith("/") || name.includes("\\") || name.includes("\0")) return false;
-  if (name.split("/").includes("..")) return false;
+  const segments = name.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith(".restore-"))) return false;
   if (ALLOWED_FILES.includes(name)) return true;
+  if (segments[0] === "sessions") return sessionIdOf(name) !== undefined;
   return ALLOWED_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+function sessionIdOf(name: string): string | undefined {
+  const id = /^sessions\/md_([^/]+)\//.exec(name)?.[1] ?? /^sessions\/([^/]+)_store\.json$/.exec(name)?.[1];
+  return isValidSessionId(id) ? id : undefined;
 }
 
 function readDirRecursive(dir: string, prefix: string, out: Record<string, Uint8Array>): void {
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".restore-")) continue;
     const rel = `${prefix}${entry.name}`;
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -303,95 +312,70 @@ function sealMetadata(portable: Record<string, unknown>): Record<string, unknown
  * Apply an archive. `skip` leaves existing sessions untouched, `replace`
  * overwrites them. A connected session is never overwritten.
  */
-export function applyBackup(
+export async function applyBackup(
   zipBytes: Uint8Array,
   strategy: "skip" | "replace",
-  isConnected: (sessionId: string) => boolean,
-): ImportReport {
-  const entries = unzipSync(zipBytes);
-  const names = Object.keys(entries);
-  if (names.length > MAX_ENTRIES) throw new Error("Archive contains too many entries");
-
-  let totalBytes = 0;
-  for (const name of names) {
-    if (!isSafeEntry(name)) throw new Error(`Refusing unsafe path in archive: ${name}`);
-    totalBytes += entries[name]?.byteLength ?? 0;
-  }
-  if (totalBytes > MAX_UNCOMPRESSED_BYTES) throw new Error("Archive expands beyond the size limit");
-
-  const manifestRaw = entries[MANIFEST_PATH];
-  let manifest: BackupManifest | null = null;
-  if (manifestRaw) {
-    try {
-      manifest = JSON.parse(new TextDecoder().decode(manifestRaw)) as BackupManifest;
-    } catch {
-      manifest = null;
-    }
-  }
-
+  isActive: (sessionId: string) => boolean,
+  root = ROOT,
+  maxBytes = MAX_UNCOMPRESSED_BYTES,
+): Promise<ImportReport> {
+  let hasManifest = false;
   const report: ImportReport = {
     imported: [],
     replaced: [],
     skipped: [],
-    unreadable: manifest?.unreadable ?? [],
+    unreadable: [],
     files: 0,
     warnings: [],
   };
 
-  // Which session IDs this archive carries, and whether they already exist here.
-  const archived = new Set<string>();
-  for (const name of names) {
-    const match = /^sessions\/md_([^/]+)\//.exec(name);
-    if (match?.[1]) archived.add(match[1]);
-    const store = /^sessions\/([^/]+)_store\.json$/.exec(name);
-    if (store?.[1]) archived.add(store[1]);
-  }
-
-  for (const name of names) {
-    if (name === MANIFEST_PATH) continue;
-    if (!isSafeEntry(name)) continue;
-
-    const sessionMatch = /^sessions\/(?:md_)?([^/]+)/.exec(name);
-    const sessionId = sessionMatch?.[1]?.replace(/_store\.json$/, "");
-
-    if (sessionId && archived.has(sessionId)) {
-      const exists = existsSync(join(SESSIONS_DIR, `md_${sessionId}`));
-      if (exists) {
-        if (strategy === "skip") {
-          if (!report.skipped.includes(sessionId)) report.skipped.push(sessionId);
-          continue;
+  await restoreZip(root, zipBytes, {
+    maxEntries: MAX_ENTRIES,
+    maxBytes,
+    validPath: isSafeEntry,
+    transformJson(name, text) {
+      const parse = () => {
+        const value: unknown = JSON.parse(text);
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON object");
+        return value as Record<string, unknown>;
+      };
+      if (name === MANIFEST_PATH) {
+        const manifest = parse();
+        if (manifest.version !== 1) throw new Error("Unsupported backup manifest version");
+        hasManifest = true;
+        if (Array.isArray(manifest.unreadable)) {
+          report.unreadable = manifest.unreadable.filter((value): value is string => typeof value === "string");
         }
-        if (isConnected(sessionId)) {
-          report.warnings.push(`${sessionId} is connected; disconnect it before replacing.`);
-          if (!report.skipped.includes(sessionId)) report.skipped.push(sessionId);
-          continue;
+      } else {
+        try {
+          return JSON.stringify(sealMetadata(parse()), null, 2);
+        } catch {
+          throw new Error(`Could not validate or seal session metadata: ${name}`);
         }
-        if (!report.replaced.includes(sessionId)) report.replaced.push(sessionId);
-      } else if (!report.imported.includes(sessionId)) {
-        report.imported.push(sessionId);
       }
-    }
-
-    const target = join(ROOT, name);
-    mkdirSync(dirname(target), { recursive: true });
-
-    if (name.endsWith("/metadata.json")) {
-      try {
-        const portable = JSON.parse(new TextDecoder().decode(entries[name])) as Record<
-          string,
-          unknown
-        >;
-        writeFileSync(target, JSON.stringify(sealMetadata(portable), null, 2), "utf8");
-      } catch (error) {
-        report.warnings.push(`metadata skipped: ${errorToString(error)}`);
+    },
+    select(files) {
+      // Recheck once immediately before publishing, after the async staging step.
+      const sessions = new Map<string, "imported" | "replaced" | "skipped">();
+      for (const { name } of files) {
+        const id = sessionIdOf(name);
+        if (!id || sessions.has(id)) continue;
+        const exists = existsSync(join(root, "sessions", `md_${id}`)) || existsSync(join(root, "sessions", `${id}_store.json`));
+        const active = isActive(id);
+        const outcome = active || (exists && strategy === "skip") ? "skipped" : exists ? "replaced" : "imported";
+        if (active) report.warnings.push(`${id} is active; stop the session before replacing.`);
+        sessions.set(id, outcome);
+        report[outcome].push(id);
       }
-    } else {
-      writeFileSync(target, entries[name]);
-    }
-    report.files += 1;
-  }
-
-  if (!manifest) report.warnings.push("manifest.json missing or unreadable; version not verified");
+      const selected = files.filter(({ name }) => {
+        const id = sessionIdOf(name) ?? /^data\/ai-memory\/([^/]+)\//.exec(name)?.[1];
+        return !id || (sessions.get(id) !== "skipped" && !isActive(id));
+      });
+      report.files = selected.length;
+      return selected;
+    },
+  });
+  if (!hasManifest) report.warnings.push("manifest.json missing; version not verified");
 
   logger.info(
     "[DataMigration] import done: %d imported, %d replaced, %d skipped",

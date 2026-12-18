@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Require a temporary setup token for the first dashboard admin. Corrupt user stores block setup rather than permitting a new admin.
 - Resolve dashboard access from the current account. Existing users sign in again; logout revokes that login and a password change revokes all logins for the account. Event streams expire and recheck access.
 - Pin webhook, agent, RAG, and media connections to validated addresses. Webhooks and RAG block private targets by default with opt-in trusted origins. Incoming link previews are opt-in and only fetch public HTML.
+- Validate and stream backup entries into private staging before publishing restored files. Skip any session with a managed connection, including pairing and reconnecting sessions.
 
 ## [3.1.4] - 2026-12-18
 

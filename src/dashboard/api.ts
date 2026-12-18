@@ -2212,10 +2212,10 @@ dashboardApi.post("/data/import", async (c) => {
   const strategy = rawStrategy === "replace" ? "replace" : "skip";
 
   try {
-    const report = applyBackup(bytes, strategy, (sessionId) =>
-      Boolean(connectionManager.getSessionStatus(sessionId).connected),
+    const report = await applyBackup(bytes, strategy, (sessionId) =>
+      connectionManager.isSessionActiveForRestore(sessionId),
     );
-    const reload = await connectionManager.loadSessions(report.imported);
+    const reload = await connectionManager.loadSessions([...report.imported, ...report.replaced]);
 
     logger.info(
       "[Dashboard] Backup imported by %s: %d imported, %d replaced, %d skipped",

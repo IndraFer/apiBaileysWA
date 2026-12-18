@@ -18,6 +18,15 @@ import { errorToString } from "@/utils/validation";
  */
 class ConnectionManager {
   private connections = new Map<string, BaileysConnection>();
+  private reconnecting = new Map<string, number>();
+  private restoringStartupSessions = false;
+
+  /** Guards restore against an old auth snapshot while a connection is starting. */
+  isSessionActiveForRestore(sessionId: string): boolean {
+    const folded = sessionId.toLowerCase();
+    return this.restoringStartupSessions ||
+      [...this.connections.keys(), ...this.reconnecting.keys()].some((id) => id.toLowerCase() === folded);
+  }
 
   /**
    * Reconnect all saved sessions on startup.
@@ -31,7 +40,7 @@ class ConnectionManager {
     const failed: string[] = [];
     for (const id of ids) {
       try {
-        if (this.connections.get(id)?.isConnected) {
+        if (this.isSessionActiveForRestore(id)) {
           failed.push(id);
           continue;
         }
@@ -46,6 +55,15 @@ class ConnectionManager {
   }
 
   async reconnectSavedSessions(): Promise<void> {
+    this.restoringStartupSessions = true;
+    try {
+      await this.connectSavedSessions();
+    } finally {
+      this.restoringStartupSessions = false;
+    }
+  }
+
+  private async connectSavedSessions(): Promise<void> {
     const saved = await getSavedSessionsWithMetadata<SessionMetadata>();
 
     if (saved.length === 0) {
@@ -150,6 +168,17 @@ class ConnectionManager {
    */
   async reconnectSession(sessionId: string): Promise<{ qrCode?: string; pairingCode?: string }> {
     assertValidSessionId(sessionId);
+    this.reconnecting.set(sessionId, (this.reconnecting.get(sessionId) ?? 0) + 1);
+    try {
+      return await this.reconnectSavedSession(sessionId);
+    } finally {
+      const remaining = (this.reconnecting.get(sessionId) ?? 1) - 1;
+      if (remaining > 0) this.reconnecting.set(sessionId, remaining);
+      else this.reconnecting.delete(sessionId);
+    }
+  }
+
+  private async reconnectSavedSession(sessionId: string): Promise<{ qrCode?: string; pairingCode?: string }> {
     const existing = this.connections.get(sessionId);
     if (existing?.isConnected) {
       return { qrCode: existing.qrCode ?? undefined };
