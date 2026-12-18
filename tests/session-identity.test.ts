@@ -531,6 +531,22 @@ test("event streams cap each account and reclaim a stream that stops reading", a
   }
 });
 
+test("dashboard Messaging validates the JSON payload before looking up a transport", async () => {
+  const headers = await dashboardHeaders("admin");
+  const delivered = spyOn({ send: async (_jid: string, _message: unknown) => ({ key: { id: "sent" } }) }, "send");
+  const transport = spyOn(connectionManager, "getSession").mockReturnValue({ sendMessage: delivered } as unknown as ReturnType<typeof connectionManager.getSession>);
+  const send = (body: unknown) => dashboardApi.request("/sessions/dashboard-message-fixture/send", jsonRequest(headers, body));
+  try {
+    expect((await send(null)).status).toBe(400);
+    expect((await send({ receiver: "628123450033", message: { image: { url: "not-an-http-url" } } })).status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
+    expect((await send({ receiver: "628123450033", message: { text: "Fixture" } })).status).toBe(200);
+    expect(delivered).toHaveBeenCalledWith("628123450033@s.whatsapp.net", { text: "Fixture" });
+  } finally {
+    transport.mockRestore();
+  }
+});
+
 test("single-send REST routes keep LIDs intact and only verify actual phone numbers", async () => {
   const id = "lid-send-fixture";
   const lid = "123456789123456@lid";

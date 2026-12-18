@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import connectionManager from "@/baileys/connectionManager";
+import { readJsonObject } from "@/lib/request";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { sessionValidator } from "@/middleware/sessionValidator";
@@ -57,11 +58,12 @@ profileRoutes.get("/:sessionId", sessionValidator, async (c) => {
  */
 profileRoutes.patch("/:sessionId/status", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json();
+  const status = (await readJsonObject(c.req))?.status;
+  if (typeof status !== "string") return error(c, "Status must be a string", 400);
 
   try {
     const session = connectionManager.getSession(sessionId);
-    await session.updateProfileStatus(body.status);
+    await session.updateProfileStatus(status);
     return success(c, null, "Profile status updated");
   } catch (err) {
     return error(c, `Failed to update status: ${(err as Error).message}`);
@@ -74,11 +76,12 @@ profileRoutes.patch("/:sessionId/status", sessionValidator, async (c) => {
  */
 profileRoutes.patch("/:sessionId/name", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json();
+  const name = (await readJsonObject(c.req))?.name;
+  if (typeof name !== "string") return error(c, "Name must be a string", 400);
 
   try {
     const session = connectionManager.getSession(sessionId);
-    await session.updateProfileName(body.name);
+    await session.updateProfileName(name);
     return success(c, null, "Profile name updated");
   } catch (err) {
     return error(c, `Failed to update name: ${(err as Error).message}`);
@@ -91,8 +94,7 @@ profileRoutes.patch("/:sessionId/name", sessionValidator, async (c) => {
  */
 profileRoutes.patch("/:sessionId/picture", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json().catch(() => null);
-  const url = outboundMediaUrl.safeParse(body?.url);
+  const url = outboundMediaUrl.safeParse((await readJsonObject(c.req))?.url);
   if (!url.success) return error(c, "Invalid image URL", 400);
 
   try {
@@ -136,8 +138,10 @@ profileRoutes.get("/:sessionId/picture/:jid", sessionValidator, async (c) => {
  */
 profileRoutes.post("/:sessionId/block", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json();
-  const { jid, action } = body; // action: "block" | "unblock"
+  const { jid, action } = (await readJsonObject(c.req)) ?? {};
+  if (typeof jid !== "string" || !jid.trim() || (action !== "block" && action !== "unblock")) {
+    return error(c, "Provide a JID and an action of block or unblock", 400);
+  }
 
   try {
     const session = connectionManager.getSession(sessionId);
@@ -145,7 +149,7 @@ profileRoutes.post("/:sessionId/block", sessionValidator, async (c) => {
     await session.updateBlockStatus(formattedJid, action);
     return success(c, null, `User ${action}ed successfully`);
   } catch (err) {
-    return error(c, `Failed to ${body.action} user: ${(err as Error).message}`);
+    return error(c, `Failed to ${action} user: ${(err as Error).message}`);
   }
 });
 

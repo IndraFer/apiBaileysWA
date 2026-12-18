@@ -50,6 +50,7 @@ import eventBus, { type DashboardEvent } from "@/dashboard/eventBus";
 import { forgetSessionOwner, getSessionOwner, setSessionOwner } from "@/dashboard/sessionOwners";
 import { onDashboardUsersChanged } from "@/dashboard/userStore";
 import logger from "@/lib/logger";
+import { readJsonObject } from "@/lib/request";
 import { error } from "@/lib/response";
 import { isBun } from "@/lib/runtime";
 import {
@@ -61,6 +62,7 @@ import {
 } from "@/lib/secretBox";
 import { isValidSessionId } from "@/lib/sessionId";
 import { activeWebhookSecrets } from "@/lib/webhookSecrets";
+import { outboundMessageSchema } from "@/schemas/chat";
 import { aiConfigPatchSchema, createSessionSchema } from "@/schemas/session";
 import {
   isApprovedAgentUrl,
@@ -96,6 +98,7 @@ import {
 } from "@/services/chatRoomWork";
 import { applyBackup, buildBackup } from "@/services/dataMigration";
 import { getHealthSnapshot } from "@/services/healthMetrics";
+import { OutboundMediaError, prepareOutboundMessage } from "@/services/outboundMedia";
 import { listTakeovers } from "@/services/manualTakeover";
 import { readDailyHistory } from "@/services/metricsHistory";
 import { resolveRoutingConfig } from "@/services/routing";
@@ -784,8 +787,9 @@ dashboardApi.put("/sessions/:sessionId/assignees", async (c) => {
   if (!isValidSessionId(sessionId))
     return c.json({ success: false, message: "Invalid session id" }, 400);
 
-  const body = await c.req.json().catch(() => ({}));
-  const userIds = Array.isArray(body?.userIds)
+  const body = await readJsonObject(c.req);
+  if (!body) return error(c, "Expected session assignments", 400);
+  const userIds = Array.isArray(body.userIds)
     ? body.userIds.map((id: unknown) => String(id)).filter(Boolean)
     : [];
   const applied = setSessionAssignees(sessionId, userIds);
@@ -805,7 +809,8 @@ dashboardApi.patch("/sessions/:sessionId/settings", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const rawBody = await c.req.json().catch(() => ({}));
+  const rawBody = await readJsonObject(c.req);
+  if (!rawBody) return error(c, "Expected session settings", 400);
   const parsed = createSessionSchema.safeParse(rawBody);
   if (!parsed.success) return error(c, parsed.error.issues[0].message, 400);
   const body = parsed.data ?? {};
@@ -884,8 +889,8 @@ dashboardApi.put("/sessions/:sessionId/webhook", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => null);
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
+  const body = await readJsonObject(c.req);
+  if (!body) {
     return error(c, "Expected a webhook settings object", 400);
   }
   if (body.webhookUrl !== undefined && typeof body.webhookUrl !== "string") {
@@ -943,7 +948,7 @@ dashboardApi.post("/sessions/:sessionId/webhook/rotate", async (c) => {
   if (sessionDenied) return sessionDenied;
 
   try {
-    const body = await c.req.json().catch(() => ({}));
+    const body = (await readJsonObject(c.req)) ?? {};
     const requestedGrace = Number(body.graceMs ?? config.webhook.secretGraceMs);
     const graceMs = Number.isFinite(requestedGrace)
       ? Math.min(Math.max(requestedGrace, 0), 7 * 24 * 60 * 60 * 1000)
@@ -1328,7 +1333,7 @@ dashboardApi.post("/sessions/:sessionId/webhook/test", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
 
   try {
     const session = connectionManager.getSession(sessionId);
@@ -1679,20 +1684,24 @@ dashboardApi.post("/sessions/:sessionId/send", async (c) => {
   const sessionId = c.req.param("sessionId");
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
-  const body = await c.req.json();
-  const { receiver, message, isGroup } = body;
+  const body = await readJsonObject(c.req);
+  const receiver = typeof body?.receiver === "string" ? body.receiver.trim() : "";
+  if (!receiver) return error(c, "Receiver is required", 400);
+  const message = outboundMessageSchema.safeParse(body?.message);
+  if (!message.success) return error(c, message.error.issues[0].message, 400);
 
   try {
     const session = connectionManager.getSession(sessionId);
     const { formatPhone, formatGroup } = await import("@/utils/phone");
-    const jid = isGroup ? formatGroup(receiver) : formatPhone(receiver);
-    const result = await session.sendMessage(jid, message);
+    const jid = body?.isGroup === true ? formatGroup(receiver) : formatPhone(receiver);
+    const result = await session.sendMessage(jid, await prepareOutboundMessage(message.data));
     return c.json({
       success: true,
       message: "Message sent",
       data: { key: result?.key },
     });
   } catch (err) {
+    if (err instanceof OutboundMediaError) return error(c, err.message, 400);
     return error(c, (err as Error).message, 500);
   }
 });
@@ -1777,7 +1786,7 @@ dashboardApi.post("/sessions/:sessionId/chats/:jid/pin", async (c) => {
   const sessionId = c.req.param("sessionId");
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
-  const body = await c.req.json().catch(() => null);
+  const body = await readJsonObject(c.req);
   if (typeof body?.pinned !== "boolean") return error(c, "Pinned must be a boolean", 400);
 
   try {
@@ -1804,8 +1813,8 @@ dashboardApi.post("/sessions/:sessionId/chats/:jid/handover/:action{claim|resolv
   const sessionId = c.req.param("sessionId");
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
-  const body = await c.req.json().catch(() => null);
-  if (!Number.isSafeInteger(body?.requestedAt) || body.requestedAt <= 0) {
+  const requestedAt = (await readJsonObject(c.req))?.requestedAt;
+  if (typeof requestedAt !== "number" || !Number.isSafeInteger(requestedAt) || requestedAt <= 0) {
     return error(c, "A handover request timestamp is required", 400);
   }
   try {
@@ -1815,8 +1824,8 @@ dashboardApi.post("/sessions/:sessionId/chats/:jid/handover/:action{claim|resolv
       return error(c, "Invalid chat room", 400);
     const resolve = c.req.param("action") === "resolve";
     const updated = resolve
-      ? session.resolveHandover(jid, body.requestedAt)
-      : session.claimHandover(jid, body.requestedAt);
+      ? session.resolveHandover(jid, requestedAt)
+      : session.claimHandover(jid, requestedAt);
     if (!updated) return error(c, "Handover has changed. Refresh the chat and try again.", 409);
     return c.json({ success: true, message: resolve ? "Handover resolved" : "Handover claimed" });
   } catch (err) {
@@ -1935,7 +1944,7 @@ dashboardApi.post("/sessions/:sessionId/chats/send-text", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
   const role = getDashboardRole(c);
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const receiver = String(body.receiver || "").trim();
   const text = String(body.text || "").trim();
   const isGroup = body.isGroup === true;
@@ -2025,7 +2034,7 @@ dashboardApi.post("/sessions/:sessionId/chats/presence", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const type = String(body.type || "").trim();
   const rawJid = String(body.jid || "").trim();
 
@@ -2071,7 +2080,7 @@ dashboardApi.post("/sessions/:sessionId/chats/delete", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const jid = typeof body.jid === "string" ? body.jid.trim() : "";
   if (!jid) {
     return c.json({ success: false, message: "Provide the jid of the open chat" }, 400);
@@ -2136,7 +2145,7 @@ dashboardApi.post("/sessions/:sessionId/chats/end", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const jid = typeof body.jid === "string" ? body.jid.trim() : "";
   if (!jid) return c.json({ success: false, message: "Provide the jid of the open chat" }, 400);
 
@@ -2321,7 +2330,7 @@ dashboardApi.post("/sessions/:sessionId/chats/:jid/takeover", async (c) => {
   if (sessionDenied) return sessionDenied;
 
   const jid = decodeURIComponent(c.req.param("jid"));
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const hours = Math.min(Math.max(Number(body?.hours ?? 24) || 24, 1), 168);
   const until = Date.now() + hours * 60 * 60 * 1000;
 
@@ -2516,7 +2525,7 @@ dashboardApi.post("/sessions/:sessionId/chats/clear", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const jid = typeof body.jid === "string" ? body.jid.trim() : "";
   if (!jid) {
     return c.json({ success: false, message: "Provide the jid of the open chat" }, 400);
@@ -2676,7 +2685,7 @@ dashboardApi.post("/sessions/:sessionId/groups/:jid/kick", async (c) => {
   if (sessionDenied) return sessionDenied;
 
   const jid = decodeURIComponent(c.req.param("jid"));
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const participant = String(body.participant || "").trim();
   if (!participant) return c.json({ success: false, message: "Participant is required" }, 400);
 
@@ -2731,7 +2740,7 @@ dashboardApi.post("/groups/:sessionId/create", async (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const groupName = String(body.groupName || "").trim();
   const participants = Array.isArray(body.participants)
     ? body.participants.map((p: unknown) => String(p).trim()).filter(Boolean)
@@ -2995,7 +3004,7 @@ dashboardApi.post("/api-keys", async (c) => {
   const denied = requireCapability(c, "manageApiKeys");
   if (denied) return denied;
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const label = String(body.label ?? "").trim();
   if (label.length < 2 || label.length > 64) {
     return c.json({ success: false, message: "label must be 2-64 characters" }, 400);

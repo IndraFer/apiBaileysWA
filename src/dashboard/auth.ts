@@ -11,7 +11,7 @@ import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import { type DashboardUser, dashboardUserStore, UserStoreUnavailable } from "@/dashboard/userStore";
 import logger from "@/lib/logger";
-import { isSecureRequest } from "@/lib/request";
+import { isSecureRequest, readJsonObject } from "@/lib/request";
 import { hashPassword, verifyPassword } from "@/lib/runtime";
 import { authRateLimit, getClientIp } from "@/middleware/rateLimit";
 import { lockRemainingMs, recordLoginFailure, resetLoginFailures } from "@/services/loginGuard";
@@ -179,10 +179,9 @@ dashboardAuth.onError((err, c) => {
 dashboardAuth.post("/login", authRateLimit, async (c) => {
   if (config.dashboard.jwtMisconfigured) return jwtMisconfiguredResponse(c);
 
-  const body = await c.req.json();
-  const { username, password } = body;
+  const { username, password } = (await readJsonObject(c.req)) ?? {};
 
-  if (!username || !password) {
+  if (typeof username !== "string" || !username || typeof password !== "string" || !password) {
     return c.json({ success: false, message: "Username and password required" }, 400);
   }
 
@@ -266,8 +265,7 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
 
   const initial = loadUsers();
   const bootstrap = initial.length === 0;
-  const body = await c.req.json().catch(() => null);
-  const { username, password, bootstrapToken } = body ?? {};
+  const { username, password, bootstrapToken } = (await readJsonObject(c.req)) ?? {};
   if (bootstrap && !validBootstrapToken(bootstrapToken)) {
     return c.json({ success: false, message: "A valid dashboard setup token is required" }, 403);
   }
@@ -438,10 +436,9 @@ export async function dashboardAuthMiddleware(c: Context, next: Next) {
  */
 dashboardAuth.put("/password", dashboardAuthMiddleware, async (c) => {
   const userPayload = c.get("dashboardUser") as DashboardUserPayload;
-  const body = await c.req.json().catch(() => ({}));
-  const { currentPassword, newPassword } = body;
+  const { currentPassword, newPassword } = (await readJsonObject(c.req)) ?? {};
 
-  if (!currentPassword || !newPassword) {
+  if (typeof currentPassword !== "string" || !currentPassword || typeof newPassword !== "string" || !newPassword) {
     return c.json({ success: false, message: "Current and new password required" }, 400);
   }
 
@@ -487,7 +484,7 @@ dashboardAuth.post("/users", dashboardAuthMiddleware, async (c) => {
   if (userPayload.role !== "admin")
     return c.json({ success: false, message: "Forbidden: Admin only" }, 403);
 
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
   const username = String(body.username || "")
     .toLowerCase()
     .trim();
@@ -591,7 +588,8 @@ dashboardAuth.put("/users/:id/sessions", dashboardAuthMiddleware, async (c) => {
     return c.json({ success: false, message: "Forbidden: Admin only" }, 403);
 
   const targetId = c.req.param("id") ?? "";
-  const body = await c.req.json().catch(() => ({}));
+  const body = await readJsonObject(c.req);
+  if (!body) return c.json({ success: false, message: "Expected session assignments" }, 400);
   const assignedSessions = normalizeAssignedSessions(body.assignedSessions);
 
   const users = loadUsers();
@@ -635,7 +633,7 @@ dashboardAuth.put("/users/:id/role", dashboardAuthMiddleware, async (c) => {
     return c.json({ success: false, message: "Forbidden: Admin only" }, 403);
 
   const targetId = c.req.param("id");
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await readJsonObject(c.req)) ?? {};
 
   if (body.role !== "admin" && body.role !== "manager" && body.role !== "assistant") {
     return c.json(

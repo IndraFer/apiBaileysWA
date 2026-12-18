@@ -1,8 +1,16 @@
 /**
  * Request helpers shared by the HTTP layer.
  */
-import type { Context } from "hono";
+import type { Context, HonoRequest } from "hono";
 import config from "@/config";
+
+/** Decode an object-shaped JSON body without trusting the shape of its fields. */
+export async function readJsonObject(req: HonoRequest): Promise<Record<string, unknown> | null> {
+  const value: unknown = await req.json().catch(() => null);
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
 
 /**
  * True when the request reached us over HTTPS, either directly or through a

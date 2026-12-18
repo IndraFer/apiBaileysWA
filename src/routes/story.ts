@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import connectionManager from "@/baileys/connectionManager";
+import { readJsonObject } from "@/lib/request";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { sessionValidator } from "@/middleware/sessionValidator";
@@ -17,7 +18,7 @@ storyRoutes.use("*", authMiddleware);
  */
 storyRoutes.post("/:sessionId/share", sessionValidator, async (c) => {
   const sessionId = c.req.param("sessionId") ?? "";
-  const body = await c.req.json().catch(() => null);
+  const body = await readJsonObject(c.req);
   const receiver = body?.receiver;
   const message = outboundMessageSchema.safeParse(body?.message);
   if (!message.success) return error(c, message.error.issues[0].message, 400);
