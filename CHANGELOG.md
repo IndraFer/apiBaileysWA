@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.4] - 2026-12-18
+
+### Changed
+
+- On narrow screens, show Sessions, webhook deliveries, API keys, and API requests as cards instead of scrolling tables. Improve Memory card spacing and pagination.
+- On phones, show the Chat Rooms list and conversation separately, with a back button and touch-friendly actions. Opening the list no longer marks the first chat as read.
+
 ## [3.1.3] - 2026-12-18
 
 ### Fixed
