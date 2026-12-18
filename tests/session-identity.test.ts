@@ -500,6 +500,33 @@ test("event snapshots and streams enforce session and capability boundaries", as
   }
 });
 
+test("event streams cap each account and reclaim a stream that stops reading", async () => {
+  const headers = await dashboardHeaders("admin");
+  const secondLogin = await dashboardHeaders("admin");
+  const open = (tokenHeaders = headers) => dashboardApi.request("/events/stream", { headers: tokenHeaders });
+  const streams: Response[] = [];
+  const listeners = eventBus.listenerCount("baileys-event");
+  try {
+    for (let i = 0; i < 8; i++) {
+      const stream = await open();
+      streams.push(stream);
+      expect(stream.status).toBe(200);
+    }
+    const extra = await open(secondLogin);
+    if (extra.ok) streams.push(extra);
+    expect(extra.status).toBe(429);
+    for (let i = 0; i < 40; i++) eventBus.emit("baileys-event", { sessionId: "fixture", event: "presence.update", data: i });
+    await new Promise<void>((done) => setImmediate(done));
+    expect(eventBus.listenerCount("baileys-event")).toBe(listeners);
+    const recovered = await open();
+    streams.push(recovered);
+    expect(recovered.status).toBe(200);
+  } finally {
+    await Promise.all(streams.map((stream) => stream.body?.cancel()));
+    eventBus.clearEvents();
+  }
+});
+
 test("single-send REST routes keep LIDs intact and only verify actual phone numbers", async () => {
   const id = "lid-send-fixture";
   const lid = "123456789123456@lid";

@@ -2809,7 +2809,10 @@ function visibleSessionEvents(c: Context, sessionId = "") {
 }
 
 const MAX_DASHBOARD_STREAMS = 100;
+const MAX_USER_STREAMS = 8;
+const MAX_PENDING_STREAM_WRITES = 16;
 let dashboardStreams = 0;
+const userStreams = new Map<string, number>();
 
 function streamDashboardEvents(
   c: Context,
@@ -2820,9 +2823,20 @@ function streamDashboardEvents(
   c.header("Cache-Control", "no-store");
   if (dashboardStreams >= MAX_DASHBOARD_STREAMS) return error(c, "Dashboard event streams are busy", 503);
   const initial = getDashboardUserPayload(c);
+  if ((userStreams.get(initial.sub) ?? 0) >= MAX_USER_STREAMS) {
+    return error(c, "Too many dashboard streams for this account", 429);
+  }
   return streamSSE(c, async (stream) => {
     dashboardStreams++;
+    userStreams.set(initial.sub, (userStreams.get(initial.sub) ?? 0) + 1);
     const closed = Promise.withResolvers<void>();
+    let pendingWrites = 0;
+    const write = (message: Parameters<typeof stream.writeSSE>[0]) => {
+      pendingWrites++;
+      void stream.writeSSE(message)
+        .catch(() => stream.abort())
+        .finally(() => { pendingWrites--; });
+    };
     const allowed = () => {
       try {
         const user = currentDashboardPrincipal(initial);
@@ -2834,10 +2848,11 @@ function streamDashboardEvents(
       }
     };
     const handler = (ev: DashboardEvent) => {
-      if (!matches(ev)) return;
-      if (!allowed()) return closed.resolve();
+      if (stream.aborted || !matches(ev)) return;
+      if (!allowed()) return stream.abort();
       if (!hasSessionAccess(c, ev.sessionId)) return;
-      void stream.writeSSE({
+      if (pendingWrites >= MAX_PENDING_STREAM_WRITES) return stream.abort();
+      write({
         event: "baileys-event",
         data: JSON.stringify(ev),
         id: `${ev.timestamp}`,
@@ -2845,13 +2860,13 @@ function streamDashboardEvents(
     };
     eventBus.on("baileys-event", handler);
     const heartbeat = setInterval(() => {
-      if (!allowed()) return closed.resolve();
-      void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() });
+      if (!allowed()) return stream.abort();
+      if (!pendingWrites) write({ event: "heartbeat", data: new Date().toISOString() });
     }, 30_000);
-    const expiry = setTimeout(closed.resolve, Math.max(0, initial.exp * 1000 - Date.now()));
+    const expiry = setTimeout(() => stream.abort(), Math.max(0, initial.exp * 1000 - Date.now()));
     stream.onAbort(closed.resolve);
     const unsubscribe = onDashboardUsersChanged(() => {
-      if (!allowed()) closed.resolve();
+      if (!allowed()) stream.abort();
     });
     try {
       await closed.promise;
@@ -2861,6 +2876,9 @@ function streamDashboardEvents(
       clearInterval(heartbeat);
       eventBus.off("baileys-event", handler);
       dashboardStreams--;
+      const remaining = (userStreams.get(initial.sub) ?? 1) - 1;
+      if (remaining > 0) userStreams.set(initial.sub, remaining);
+      else userStreams.delete(initial.sub);
     }
   });
 }
