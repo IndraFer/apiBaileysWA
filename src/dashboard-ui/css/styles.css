@@ -2980,11 +2980,17 @@ details[open] > summary::before {
   margin-block: 0 0.75rem;
 }
 
-.webhook-event-grid {
+.webhook-event-groups {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
-  align-items: start;
   gap: 0.75rem;
+}
+
+.webhook-event-grid {
+  --event-gap: 0.5rem;
+  --event-third: calc((100% - 2 * var(--event-gap)) / 3);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(14rem, var(--event-third))), 1fr));
+  gap: var(--event-gap);
 }
 
 .webhook-event-group {
@@ -2992,7 +2998,7 @@ details[open] > summary::before {
   border: 1px solid var(--border);
   border-radius: 0.65rem;
   background: var(--bg-card);
-  padding: 0.1rem 0.7rem 0.35rem;
+  padding: 0.3rem 0.65rem 0.65rem;
 }
 
 .webhook-event-group legend {
@@ -3007,7 +3013,9 @@ details[open] > summary::before {
   align-items: center;
   min-block-size: 44px;
   margin-block: 0;
-  padding: 0.35rem 0.15rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
 }
 
 .webhook-event-row .toggle-copy {

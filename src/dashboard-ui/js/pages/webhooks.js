@@ -2,6 +2,17 @@
 (() => {
   const EVENT_GROUPS = [
     {
+      title: "Connection & Activity",
+      events: [
+        ["connection.update", "Session connection or pairing status changed."],
+        ["presence.update", "Availability, typing, or recording changed."],
+        ["call", "WhatsApp call activity, including incoming offers."],
+        ["blocklist.set", "The full blocklist was received."],
+        ["blocklist.update", "Contacts were blocked or unblocked."],
+        ["messaging-history.set", "History arrived when full history sync is enabled."],
+      ],
+    },
+    {
       title: "Messages",
       events: [
         ["messages.upsert", "Incoming and outgoing messages."],
@@ -32,17 +43,6 @@
         ["labels.association", "Labels attached to or removed from chats or messages."],
       ],
     },
-    {
-      title: "Connection & Activity",
-      events: [
-        ["connection.update", "Session connection or pairing status changed."],
-        ["presence.update", "Availability, typing, or recording changed."],
-        ["call", "WhatsApp call activity, including incoming offers."],
-        ["blocklist.set", "The full blocklist was received."],
-        ["blocklist.update", "Contacts were blocked or unblocked."],
-        ["messaging-history.set", "History arrived when full history sync is enabled."],
-      ],
-    },
   ];
   const ALL_EVENTS = EVENT_GROUPS.flatMap(({ events }) => events.map(([event]) => event));
 
@@ -51,17 +51,19 @@
       ({ title, events }) => `
         <fieldset class="webhook-event-group">
           <legend>${escapeHtml(title)}</legend>
-          ${events.map(([event, help]) => `
-            <label class="toggle-row webhook-event-row">
-              <input type="checkbox" role="switch" class="toggle-input" name="webhook-event"
-                value="${event}" aria-labelledby="wh-label-${event}" aria-describedby="wh-help-${event}"
-                ${selectedEvents.includes(event) ? "checked" : ""} />
-              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-              <span class="toggle-copy">
-                <code id="wh-label-${event}">${event}</code>
-                <small id="wh-help-${event}">${escapeHtml(help)}</small>
-              </span>
-            </label>`).join("")}
+          <div class="webhook-event-grid">
+            ${events.map(([event, help]) => `
+              <label class="toggle-row webhook-event-row">
+                <input type="checkbox" role="switch" class="toggle-input" name="webhook-event"
+                  value="${event}" aria-labelledby="wh-label-${event}" aria-describedby="wh-help-${event}"
+                  ${selectedEvents.includes(event) ? "checked" : ""} />
+                <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                <span class="toggle-copy">
+                  <code id="wh-label-${event}">${event}</code>
+                  <small id="wh-help-${event}">${escapeHtml(help)}</small>
+                </span>
+              </label>`).join("")}
+          </div>
         </fieldset>`,
     ).join("");
   }
@@ -412,7 +414,7 @@ x-webhook-secret: &lt;optional secret&gt;</pre>
             <section class="webhook-events form-group" aria-labelledby="webhook-events-title">
               <h4 id="webhook-events-title">Event Subscriptions</h4>
               <p class="text-sm">All events are on by default. Turn off events you do not need, then save. If you leave every switch off, the server treats it as no session filter.</p>
-              <div class="webhook-event-grid">${renderEventGroups(selectedEvents)}</div>
+              <div class="webhook-event-groups">${renderEventGroups(selectedEvents)}</div>
             </section>
             <div class="webhook-form-actions flex gap-1">
               <button type="submit" class="btn btn-primary btn-sm">Save Webhook</button>
