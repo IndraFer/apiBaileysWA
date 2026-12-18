@@ -4,10 +4,12 @@ services:
             context: .
             dockerfile: Dockerfile.node
         restart: unless-stopped
-        # Publish the same port the app listens on inside the container, so
-        # changing PORT in .env can never silently break the mapping.
+        user: "${API_UID:-1000}:${API_GID:-1000}"
+        security_opt:
+            - no-new-privileges:true
+        # Keep the published API private to the host by default.
         ports:
-            - "${PORT:-3000}:${PORT:-3000}"
+            - "${API_BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:${PORT:-3000}"
         env_file:
             - .env
         environment:

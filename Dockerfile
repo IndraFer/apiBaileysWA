@@ -1,24 +1,18 @@
-FROM oven/bun:latest AS base
+FROM oven/bun:alpine
 WORKDIR /app
 
-# Install dependencies
-COPY package.json bun.lockb* ./
-RUN bun install --frozen-lockfile --production
+COPY package.json ./
+RUN bun install --production
 
-RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+COPY tsconfig.json ./
+COPY src ./src
+RUN mkdir -p sessions media logs data && chown bun:bun sessions media logs data
 
-# Copy source
-COPY . .
-
-# Create required directories
-RUN mkdir -p sessions media logs data
-
-# Expose port
+ENV NODE_ENV=production
+USER bun
 EXPOSE 3000
 
-# Health check (respects PORT so a custom port does not report unhealthy)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -f "http://localhost:${PORT:-3000}/status" || exit 1
+  CMD bun -e 'const res = await fetch(`http://127.0.0.1:${Bun.env.PORT || 3000}/status`); process.exit(res.ok ? 0 : 1)'
 
-CMD ["bun", "run", "dev"]
-#CMD ["bun", "src/index.ts"]
+CMD ["bun", "src/index.ts"]

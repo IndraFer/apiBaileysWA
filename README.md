@@ -994,6 +994,31 @@ cp .env.example .env
 # edit .env (secrets, dashboard JWT, webhook flags, …)
 ```
 
+#### Prepare bind mounts before starting or upgrading
+
+Both images run as a **non-root** user. Compose defaults to UID/GID `1000:1000`
+and binds the API to `127.0.0.1` on the host. On a fresh install, create the
+four directories with the same ownership as the container user. For example,
+to use your unprivileged host account on Linux:
+
+```bash
+mkdir -p sessions media logs data
+id -u   # set API_UID to this value in .env
+id -g   # set API_GID to this value in .env
+```
+
+If upgrading older root-owned bind mounts, stop the old gateway and back up
+its data first. Have the host administrator grant the chosen UID/GID access to
+**only** `sessions/`, `media/`, `logs/`, and `data/`, including their existing
+contents. Do not use `chmod 777`, delete credentials, or pair again. The new
+container must be able to read its credential files and create and rename
+files in those directories. No automated ownership migration runs on startup.
+
+When the proxy runs on the host, point it at `127.0.0.1:${PORT}`. For a proxy on
+the Compose network, route directly to `api:${PORT}`. Only set
+`API_BIND_ADDRESS` to a LAN address or `0.0.0.0` if direct access is intended
+and protected. Use a firewall or proxy policy for tighter network egress.
+
 #### Option A: Docker with Bun (Default & Recommended)
 
 ```bash
@@ -1045,6 +1070,11 @@ PORT=8080   # → host 8080 → container 8080, healthy
 ```
 
 To stop containers: `docker compose down`
+
+The Dockerfiles use version tags and resolve dependencies at build time; builds
+are not reproducible by default. Image building, scanning and publishing are
+managed by the operator. To smoke-test a locally built image with fresh temporary
+volumes, run `bash scripts/check-container.sh <image>`.
 
 ---
 
