@@ -129,19 +129,38 @@ export function findDashboardUserById(userId: string): DashboardUser | undefined
   return loadUsers().find((user) => user.id === userId);
 }
 
-type DashboardEnv = {
-  Variables: {
-    dashboardUser: { sub: string; username: string; role: string; exp: number };
-  };
+type LoginClaims = { sub: string; sid: string; exp: number; scope: "dashboard" | "stream" };
+
+export type DashboardUserPayload = LoginClaims & {
+  username: string;
+  role: DashboardUser["role"];
+  allSessions: boolean;
+  assignedSessions: string[];
 };
 
-type DashboardUserPayload = {
-  sub: string;
-  username: string;
-  role: "admin" | "manager" | "assistant";
-  exp: number;
-  scope?: "stream";
-};
+type DashboardEnv = { Variables: { dashboardUser: DashboardUserPayload } };
+
+function newLogin(user: DashboardUser): LoginClaims {
+  const now = Math.floor(Date.now() / 1000);
+  const login = { id: randomUUID(), exp: now + SESSION_TTL_SECONDS };
+  // Cap concurrent logins and keep only unexpired records.
+  user.loginSessions = [...(user.loginSessions ?? []).filter(({ exp }) => exp > now).slice(-15), login];
+  return { sub: user.id, sid: login.id, exp: login.exp, scope: "dashboard" };
+}
+
+export function currentDashboardPrincipal(claims: LoginClaims): DashboardUserPayload | null {
+  if (claims.exp <= Math.floor(Date.now() / 1000)) return null;
+  const user = findDashboardUserById(claims.sub);
+  if (!user || getUserStatus(user) !== "active") return null;
+  if (!user.loginSessions?.some(({ id, exp }) => id === claims.sid && exp >= claims.exp)) return null;
+  return {
+    ...claims,
+    username: user.username,
+    role: user.role,
+    allSessions: user.allSessions === true,
+    assignedSessions: user.assignedSessions ?? [],
+  };
+}
 
 const dashboardAuth = new Hono<DashboardEnv>();
 
@@ -216,26 +235,25 @@ dashboardAuth.post("/login", authRateLimit, async (c) => {
 
   resetLoginFailures(normalizedLogin, ip);
 
-  if (getUserStatus(user) !== "active") {
+  const latest = loadUsers();
+  const principal = latest.find((u) => u.id === user.id);
+  if (!principal || principal.passwordHash !== user.passwordHash) {
+    return c.json({ success: false, message: "Account changed. Sign in again." }, 401);
+  }
+  if (getUserStatus(principal) !== "active") {
     return c.json({ success: false, message: "Your account is pending admin approval" }, 403);
   }
 
-  const token = await sign(
-    {
-      sub: user.id,
-      username: user.username,
-      role: user.role,
-      exp: Math.floor(Date.now() / 1000) + 86400,
-    },
-    config.dashboard.jwtSecret,
-  );
+  const claims = newLogin(principal);
+  saveUsers(latest);
+  const token = await sign(claims, config.dashboard.jwtSecret);
 
   setSessionCookie(c, token);
   return c.json({
     success: true,
     data: {
       token,
-      user: { id: user.id, username: user.username, role: user.role },
+      user: { id: principal.id, username: principal.username, role: principal.role },
     },
   });
 });
@@ -304,13 +322,14 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
     createdAt: new Date().toISOString(),
   };
 
+  const claims = status === "active" ? newLogin(newUser) : null;
   if (!dashboardUserStore.write([...users, newUser], bootstrap)) {
     return c.json({ success: false, message: "Dashboard setup is already complete" }, 409);
   }
 
   logger.info("[Dashboard] New user registered: %s (role: %s)", username, role);
 
-  if (status === "pending") {
+  if (!claims) {
     return c.json({
       success: true,
       message: "Registration submitted. Please wait for admin approval.",
@@ -320,20 +339,12 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
     });
   }
 
-  const token = await sign(
-    {
-      sub: newUser.id,
-      username: newUser.username,
-      role: newUser.role,
-      exp: Math.floor(Date.now() / 1000) + 86400,
-    },
-    config.dashboard.jwtSecret,
-  );
+  const token = await sign(claims, config.dashboard.jwtSecret);
 
   setSessionCookie(c, token);
   return c.json({
     success: true,
-    message: users.length === 1 ? "Admin account created" : "Account registered",
+    message: bootstrap ? "Admin account created" : "Account registered",
     data: {
       token,
       user: { id: newUser.id, username: newUser.username, role: newUser.role },
@@ -344,28 +355,23 @@ dashboardAuth.post("/register", authRateLimit, async (c) => {
 /**
  * GET /dashboard/api/auth/me
  */
-dashboardAuth.get("/me", async (c) => {
-  const authHeader = c.req.header("Authorization");
-  const token = getCookie(c, SESSION_COOKIE) || authHeader?.replace("Bearer ", "");
-  if (!token) return c.json({ success: false, message: "Not authenticated" }, 401);
-
-  try {
-    if (config.dashboard.jwtMisconfigured) return jwtMisconfiguredResponse(c);
-    const payload = await verify(token, config.dashboard.jwtSecret, "HS256");
-    return c.json({
-      success: true,
-      data: { id: payload.sub, username: payload.username, role: payload.role },
-    });
-  } catch {
-    return c.json({ success: false, message: "Invalid or expired token" }, 401);
-  }
+dashboardAuth.get("/me", dashboardAuthMiddleware, (c) => {
+  const { sub, username, role } = c.get("dashboardUser");
+  return c.json({ success: true, data: { id: sub, username, role } });
 });
 
 /**
  * POST /dashboard/api/auth/logout
- * Clears the HttpOnly session cookie.
+ * Revokes the current login and clears its HttpOnly cookie.
  */
-dashboardAuth.post("/logout", (c) => {
+dashboardAuth.post("/logout", dashboardAuthMiddleware, (c) => {
+  const { sub, sid } = c.get("dashboardUser");
+  const users = loadUsers();
+  const user = users.find((u) => u.id === sub);
+  if (user) {
+    user.loginSessions = user.loginSessions?.filter(({ id }) => id !== sid);
+    saveUsers(users);
+  }
   clearSessionCookie(c);
   return c.json({ success: true, message: "Logged out" });
 });
@@ -375,19 +381,12 @@ dashboardAuth.post("/logout", (c) => {
  * Issue short-lived token for SSE/EventSource connections.
  */
 dashboardAuth.get("/stream-token", dashboardAuthMiddleware, async (c) => {
-  const userPayload = c.get("dashboardUser") as DashboardUserPayload;
-  const token = await sign(
-    {
-      sub: userPayload.sub,
-      username: userPayload.username,
-      role: userPayload.role,
-      scope: "stream",
-      exp: Math.floor(Date.now() / 1000) + 120,
-    },
-    config.dashboard.jwtSecret,
-  );
+  const { sub, sid, exp } = c.get("dashboardUser");
+  const now = Math.floor(Date.now() / 1000);
+  const expiresInSeconds = Math.min(120, exp - now);
+  const token = await sign({ sub, sid, scope: "stream", exp: now + expiresInSeconds }, config.dashboard.jwtSecret);
 
-  return c.json({ success: true, data: { token, expiresInSeconds: 120 } });
+  return c.json({ success: true, data: { token, expiresInSeconds } });
 });
 
 /**
@@ -414,24 +413,23 @@ dashboardAuth.get("/status", (c) => {
 export async function dashboardAuthMiddleware(c: Context, next: Next) {
   if (config.dashboard.jwtMisconfigured) return jwtMisconfiguredResponse(c);
 
-  const authHeader = c.req.header("Authorization");
-  const tokenFromHeader = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const tokenFromCookie = getCookie(c, SESSION_COOKIE);
-  const tokenFromQuery =
-    c.req.path === "/dashboard/api/events/stream" ? c.req.query("token") : undefined;
-  const token = tokenFromCookie || tokenFromHeader || tokenFromQuery;
+  const monitorStream = c.req.method === "GET" && c.req.path === "/dashboard/api/events/stream";
+  const tokenFromHeader = /^Bearer\s+(.+)$/i.exec(c.req.header("Authorization") ?? "")?.[1].trim();
+  const primary = getCookie(c, SESSION_COOKIE) || tokenFromHeader;
+  const token = primary || (monitorStream ? c.req.query("token") : undefined);
   if (!token) return c.json({ success: false, message: "Not authenticated" }, 401);
 
-  try {
-    const payload = await verify(token, config.dashboard.jwtSecret, "HS256");
-    if (tokenFromQuery && payload.scope !== "stream") {
-      return c.json({ success: false, message: "Invalid stream token" }, 401);
-    }
-    c.set("dashboardUser", payload);
-    return next();
-  } catch {
-    return c.json({ success: false, message: "Invalid or expired token" }, 401);
-  }
+  const invalid = () => c.json({ success: false, message: "Invalid or expired token" }, 401);
+  const payload = await verify(token, config.dashboard.jwtSecret, "HS256").catch(() => null);
+  if (typeof payload?.sub !== "string" || typeof payload.sid !== "string" ||
+      typeof payload.exp !== "number" || !Number.isSafeInteger(payload.exp)) return invalid();
+  const { sub, sid, exp, scope } = payload;
+  if (scope !== "stream" && scope !== "dashboard") return invalid();
+  if ((scope === "stream" && !monitorStream) || (scope === "dashboard" && !primary)) return invalid();
+  const principal = currentDashboardPrincipal({ sub, sid, exp, scope });
+  if (!principal) return invalid();
+  c.set("dashboardUser", principal);
+  return next();
 }
 
 /**
@@ -468,11 +466,14 @@ dashboardAuth.put("/password", dashboardAuthMiddleware, async (c) => {
   const updatedHash = await hashPassword(newPassword);
   const latest = loadUsers();
   const user = latest.find((u) => u.id === userPayload.sub);
-  if (!user || user.passwordHash !== previousHash || getUserStatus(user) !== "active") {
+  if (!user || user.passwordHash !== previousHash || getUserStatus(user) !== "active" ||
+      !user.loginSessions?.some(({id}) => id === userPayload.sid)) {
     return c.json({ success: false, message: "Account changed. Sign in again." }, 409);
   }
   user.passwordHash = updatedHash;
+  user.loginSessions = [];
   saveUsers(latest);
+  clearSessionCookie(c);
 
   return c.json({ success: true, message: "Password updated successfully" });
 });

@@ -701,8 +701,11 @@
       btn.textContent = "Update Password";
 
       if (res.success) {
-        Toast.success("Password updated successfully");
+        window.API.clearToken();
+        localStorage.removeItem("wa-dashboard-user");
         Modal.hide();
+        Toast.success("Password updated. Sign in again.");
+        window.App.showAuth();
       } else {
         Toast.error(res.message);
       }

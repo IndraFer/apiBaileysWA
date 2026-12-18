@@ -28,7 +28,9 @@ import type {
 } from "@/baileys/types";
 import config from "@/config";
 import {
+  currentDashboardPrincipal,
   dashboardAuthMiddleware,
+  type DashboardUserPayload,
   findDashboardUserById,
   listDashboardUsers,
   setSessionAssignees,
@@ -46,6 +48,7 @@ import {
 } from "@/dashboard/chatPresentation";
 import eventBus, { type DashboardEvent } from "@/dashboard/eventBus";
 import { forgetSessionOwner, getSessionOwner, setSessionOwner } from "@/dashboard/sessionOwners";
+import { onDashboardUsersChanged } from "@/dashboard/userStore";
 import logger from "@/lib/logger";
 import { error } from "@/lib/response";
 import { isBun } from "@/lib/runtime";
@@ -107,13 +110,6 @@ import { addWebhookLog, clearWebhookLogs, getWebhookLogs } from "@/services/webh
 const dashboardApi = new Hono();
 
 type DashboardRole = "admin" | "manager" | "assistant";
-type DashboardUserPayload = {
-  sub: string;
-  username: string;
-  role: DashboardRole;
-  exp: number;
-  scope?: "stream";
-};
 type DashboardCapability =
   | "manageSessions"
   | "createSessions"
@@ -234,18 +230,9 @@ function hasSessionAccess(c: Context, sessionId: string): boolean {
   const role = getDashboardRole(c);
   if (role === "admin") return true;
 
-  const userPayload = c.get("dashboardUser") as DashboardUserPayload;
-  const user = findDashboardUserById(String(userPayload?.sub || ""));
-
-  // Managers may be granted every session explicitly; otherwise they follow the
-  // same assignment list as assistants.
-  if (role === "manager" && user?.allSessions === true) return true;
-
-  // Ownership is access: whoever owns a session sees it without being assigned.
-  const owner = getSessionOwner(sessionId);
-  if (owner && owner === String(userPayload?.sub || "")) return true;
-
-  return (user?.assignedSessions || []).includes(sessionId);
+  const user = getDashboardUserPayload(c);
+  if (role === "manager" && user.allSessions) return true;
+  return getSessionOwner(sessionId) === user.sub || user.assignedSessions.includes(sessionId);
 }
 
 /**
@@ -2821,11 +2808,35 @@ function visibleSessionEvents(c: Context, sessionId = "") {
     (!sessionId || sessionId === eventSession) && hasSessionAccess(c, eventSession);
 }
 
-function streamDashboardEvents(c: Context, accepts: (ev: DashboardEvent) => boolean) {
+const MAX_DASHBOARD_STREAMS = 100;
+let dashboardStreams = 0;
+
+function streamDashboardEvents(
+  c: Context,
+  capability: DashboardCapability,
+  matches: (ev: DashboardEvent) => boolean,
+  sessionId?: string,
+) {
   c.header("Cache-Control", "no-store");
+  if (dashboardStreams >= MAX_DASHBOARD_STREAMS) return error(c, "Dashboard event streams are busy", 503);
+  const initial = getDashboardUserPayload(c);
   return streamSSE(c, async (stream) => {
+    dashboardStreams++;
+    const closed = Promise.withResolvers<void>();
+    const allowed = () => {
+      try {
+        const user = currentDashboardPrincipal(initial);
+        if (!user || !ROLE_CAPABILITIES[user.role].has(capability)) return false;
+        c.set("dashboardUser", user);
+        return !sessionId || hasSessionAccess(c, sessionId);
+      } catch {
+        return false;
+      }
+    };
     const handler = (ev: DashboardEvent) => {
-      if (!accepts(ev)) return;
+      if (!matches(ev)) return;
+      if (!allowed()) return closed.resolve();
+      if (!hasSessionAccess(c, ev.sessionId)) return;
       void stream.writeSSE({
         event: "baileys-event",
         data: JSON.stringify(ev),
@@ -2834,11 +2845,23 @@ function streamDashboardEvents(c: Context, accepts: (ev: DashboardEvent) => bool
     };
     eventBus.on("baileys-event", handler);
     const heartbeat = setInterval(() => {
+      if (!allowed()) return closed.resolve();
       void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() });
     }, 30_000);
-    await new Promise<void>((resolve) => stream.onAbort(resolve));
-    clearInterval(heartbeat);
-    eventBus.off("baileys-event", handler);
+    const expiry = setTimeout(closed.resolve, Math.max(0, initial.exp * 1000 - Date.now()));
+    stream.onAbort(closed.resolve);
+    const unsubscribe = onDashboardUsersChanged(() => {
+      if (!allowed()) closed.resolve();
+    });
+    try {
+      await closed.promise;
+    } finally {
+      unsubscribe();
+      clearTimeout(expiry);
+      clearInterval(heartbeat);
+      eventBus.off("baileys-event", handler);
+      dashboardStreams--;
+    }
   });
 }
 
@@ -2851,9 +2874,9 @@ dashboardApi.get("/events/stream", (c) => {
     const sessionDenied = requireSessionAccess(c, sessionId);
     if (sessionDenied) return sessionDenied;
   }
-  const visible = visibleSessionEvents(c, sessionId);
   const eventFilter = c.req.query("event") || "";
-  return streamDashboardEvents(c, (ev) => ev.event.includes(eventFilter) && visible(ev));
+  return streamDashboardEvents(c, "viewEvents", (ev) =>
+    (!sessionId || sessionId === ev.sessionId) && ev.event.includes(eventFilter), sessionId);
 });
 
 /** Chat Rooms only needs activity and receipt events from its selected session. */
@@ -2863,12 +2886,8 @@ dashboardApi.get("/sessions/:sessionId/chat-events", (c) => {
   const sessionId = c.req.param("sessionId");
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
-  const visible = visibleSessionEvents(c, sessionId);
-  return streamDashboardEvents(
-    c,
-    (ev) =>
-      (ev.event === "presence.update" || ev.event === "message-receipt.update") && visible(ev),
-  );
+  return streamDashboardEvents(c, "viewChats", (ev) =>
+    ev.sessionId === sessionId && (ev.event === "presence.update" || ev.event === "message-receipt.update"), sessionId);
 });
 
 dashboardApi.get("/events/recent", (c) => {

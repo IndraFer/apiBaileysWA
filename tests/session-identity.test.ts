@@ -1,6 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { sign } from "hono/jwt";
 import * as authState from "@/baileys/authState";
 import { BaileysConnection } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
@@ -12,12 +11,14 @@ import chatRoutes from "@/routes/chat";
 import messageRoutes from "@/routes/messages";
 import sessionRoutes from "@/routes/session";
 import * as apiKeys from "@/services/apiKeys";
+import { dashboardIdentityFixture } from "./support/dashboardIdentity";
+
+const identity = dashboardIdentityFixture();
+beforeEach(identity.start);
+afterEach(identity.stop);
 
 async function dashboardHeaders(role: "admin" | "manager" | "assistant") {
-  const jwt = await sign(
-    { sub: `fixture-${role}`, username: "fixture", role, exp: Math.floor(Date.now() / 1000) + 60 },
-    config.dashboard.jwtSecret,
-  );
+  const jwt = await identity.sign(`fixture-${role}`, "fixture", role);
   return { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" };
 }
 

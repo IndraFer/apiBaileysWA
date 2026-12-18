@@ -210,8 +210,12 @@
 
       // Logout
       document.getElementById("btn-logout").addEventListener("click", async () => {
-        // Clear the HttpOnly cookie server-side, then forget local state.
-        await API.post("/auth/logout", {});
+        // Revoke the server login before reporting logout to the user.
+        const result = await API.post("/auth/logout", {});
+        if (!result.success) {
+          Toast.error(result.message || "Could not log out");
+          return;
+        }
         API.clearToken();
         localStorage.removeItem("wa-dashboard-user");
         this.showAuth();

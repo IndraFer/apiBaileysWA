@@ -1,13 +1,17 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createCipheriv, createHmac, randomUUID } from "node:crypto";
 import { getMediaKeys, type WAMessage } from "@whiskeysockets/baileys";
-import { sign } from "hono/jwt";
 import app from "@/app";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import dashboardApi from "@/dashboard/api";
 import mediaRoutes from "@/routes/media";
 import * as apiKeys from "@/services/apiKeys";
+import { dashboardIdentityFixture } from "./support/dashboardIdentity";
+
+const identity = dashboardIdentityFixture();
+beforeEach(identity.start);
+afterEach(identity.stop);
 
 const sessionId = `media-test-${randomUUID()}`;
 const jid = "628111222333@s.whatsapp.net";
@@ -15,10 +19,7 @@ const path = `/sessions/${sessionId}/chats/${encodeURIComponent(jid)}`;
 const plain = Buffer.from("sample image bytes");
 
 async function auth(role: "admin" | "assistant" = "admin") {
-  const token = await sign(
-    { sub: "media-test", username: "test", role, exp: Math.floor(Date.now() / 1000) + 60 },
-    config.dashboard.jwtSecret,
-  );
+  const token = await identity.sign(`media-test-${role}`, "test", role);
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 }
 

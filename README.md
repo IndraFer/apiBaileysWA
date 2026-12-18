@@ -1093,6 +1093,12 @@ CSP_REPORT_ONLY=false
 An unreadable or malformed user file blocks setup; restore it from a trusted
 backup. Do not remove a damaged user file to make the setup prompt appear.
 
+Existing users keep their accounts and passwords but must sign in again after
+upgrading from an installation with stateless dashboard tokens. Dashboard access
+uses the current account role and assignments. Signing out revokes that login;
+a password change revokes all the account's dashboard logins. Neither operation
+logs out WhatsApp sessions or revokes REST keys.
+
 ### Role & Access Model
 
 - `admin`: **all sessions** plus users/approval/roles, create/delete, webhooks,

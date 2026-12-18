@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- Enforce session scope on legacy sends and dashboard event snapshots and streams. Chat Rooms uses a separate session-scoped activity stream.
+- Validate outbound message types and fetch bounded HTTP(S) attachments before sending. Baileys no longer interprets external input as a file path or fetches previews from outgoing text.
+- Scope agent reply tokens to one session and separate them from webhook signing. See the README for credential and destination migration before upgrading.
+- Retire global legacy media file downloads with `410`. Use a scoped download from a retained message instead.
+- Require a temporary setup token for the first dashboard admin. Corrupt user stores block setup rather than permitting a new admin.
+- Resolve dashboard access from the current account. Existing users sign in again; logout revokes that login and a password change revokes all logins for the account. Event streams expire and recheck access.
+
 ## [3.1.4] - 2026-12-18
 
 ### Changed

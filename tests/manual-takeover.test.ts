@@ -1,8 +1,7 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import type { BaileysEventMap, ConnectionState, WAMessage } from "@whiskeysockets/baileys";
-import { sign } from "hono/jwt";
 import { BaileysConnection } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
 import type { SessionOptions } from "@/baileys/types";
@@ -14,6 +13,11 @@ import type { ResolvedSendMessageConfig } from "@/services/aiSendTool";
 import { deleteChatRoomWork, resetChatRoomWorkCache } from "@/services/chatRoomWork";
 import type { ConversationRouter, RouterGeneration } from "@/services/conversationRouter";
 import { clearTakeover } from "@/services/manualTakeover";
+import { dashboardIdentityFixture } from "./support/dashboardIdentity";
+
+const identity = dashboardIdentityFixture();
+beforeEach(identity.start);
+afterEach(identity.stop);
 
 const phone = "628111001001@s.whatsapp.net";
 const lid = "901001001@lid";
@@ -82,10 +86,7 @@ async function fixture(options: Partial<SessionOptions> = {}, webhookFailed = fa
     rmSync(`sessions/md_${id}`, { recursive: true, force: true });
     deleteChatRoomWork(id);
   });
-  const token = await sign(
-    { sub: "operator", username: "operator", role: "admin" },
-    config.dashboard.jwtSecret,
-  );
+  const token = await identity.sign("operator", "operator", "admin");
   const dashboard = (path = "", init: RequestInit = {}) =>
     dashboardApi.request(`/sessions/${id}/chats${path}`, {
       ...init,
@@ -499,17 +500,11 @@ test("dashboard pins are alias-aware and private to the signed-in dashboard acco
   expect(pin.status).toBe(200);
   resetChatRoomWorkCache();
   expect((await (await f.dashboard()).json()).roomState[phone]).toEqual({ pinned: true });
-  const coworker = await sign(
-    { sub: "coworker", username: "coworker", role: "admin" },
-    config.dashboard.jwtSecret,
-  );
+  const coworker = await identity.sign("coworker", "coworker", "admin");
   const otherView = await f.dashboard("", { headers: { Authorization: `Bearer ${coworker}` } });
   expect(otherView.status).toBe(200);
   expect((await otherView.json()).roomState[phone]).toBeUndefined();
-  const unassigned = await sign(
-    { sub: randomUUID(), username: "unassigned", role: "assistant" },
-    config.dashboard.jwtSecret,
-  );
+  const unassigned = await identity.sign(randomUUID(), "unassigned", "assistant");
   expect(
     (
       await f.dashboard(`/${lid}/pin`, {
