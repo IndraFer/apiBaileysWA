@@ -925,7 +925,7 @@ semantics. `MAX_SESSIONS_PER_USER` (default 3) and `MAX_SESSIONS_PER_MANAGER`
 Deleting a user can revoke every session they own (logout + credentials).
 
 **Dashboard markup is sanitized before insertion.** `UI.setHtml` uses
-DOMPurify 3.4.17 and fails closed to text if the sanitizer is unavailable.
+DOMPurify 3.5.1 and fails closed to text if the sanitizer is unavailable.
 DOMPurify and Chart.js 4.4.7 are installed with the app and served locally with
 SRI. The dashboard uses system fonts when no preferred font is installed.
 

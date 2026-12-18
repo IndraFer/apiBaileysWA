@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- Update the self-hosted DOMPurify bundle to 3.5.1 and refresh Subresource Integrity to address GHSA-hrxw-jjj6-2g2j.
 - Enforce session scope on legacy sends and dashboard event snapshots and streams. Chat Rooms uses a separate session-scoped activity stream.
 - Validate outbound message types and fetch bounded HTTP(S) attachments before sending. Baileys no longer interprets external input as a file path or fetches previews from outgoing text.
 - Scope agent reply tokens to one session and separate them from webhook signing. See the README for credential and destination migration before upgrading.
