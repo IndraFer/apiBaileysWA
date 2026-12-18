@@ -9,6 +9,7 @@
  * Kept deliberately small: one reply per turn, no streaming, bounded tool
  * rounds. The webhook driver (external gateway) stays as an alternative.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import type { AiAgentConfig, RagEndpointConfig } from "@/baileys/types";
 import config from "@/config";
 import { decryptSecret } from "@/lib/secretBox";
@@ -304,11 +305,44 @@ interface CompletionOutcome {
   ok: boolean;
   body?: ChatCompletionResponse;
   error?: string;
-  retryAfterMs?: number;
   status?: number;
 }
 
-/** One HTTP call with a bounded retry for 429/5xx. */
+const MAX_COMPLETION_BYTES = 1024 * 1024;
+const MAX_PROVIDER_RETRY_DELAY_MS = 5000;
+class CompletionTooLarge extends Error {}
+
+async function readCompletionText(response: Response, limit: number, truncate = false): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const bytes = Buffer.allocUnsafe(limit);
+  let size = 0;
+  let done = false;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) {
+        done = true;
+        break;
+      }
+      const available = limit - size;
+      if (part.value.byteLength > available) {
+        if (!truncate) throw new CompletionTooLarge("Provider response exceeds the size limit");
+        bytes.set(part.value.subarray(0, available), size);
+        size = limit;
+        break;
+      }
+      bytes.set(part.value, size);
+      size += part.value.byteLength;
+    }
+    return bytes.toString("utf8", 0, size);
+  } finally {
+    if (!done) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+/** One completion budget covers connection, body reads, and retry delays. */
 async function postCompletion(
   url: string,
   payload: unknown,
@@ -316,9 +350,16 @@ async function postCompletion(
   timeoutMs: number,
 ): Promise<CompletionOutcome> {
   const maxAttempts = 3;
-  let lastError = "unknown error";
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    return { ok: false, error: "Invalid provider timeout" };
+  }
+  const deadline = performance.now() + timeoutMs;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let last: CompletionOutcome = { ok: false, error: "Provider timed out" };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal.aborted || performance.now() >= deadline) break;
+    let retryAfter: number | undefined;
     try {
       const response = await fetch(url, {
         method: "POST",
@@ -327,29 +368,32 @@ async function postCompletion(
           Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
 
       if (response.ok) {
-        return { ok: true, body: (await response.json()) as ChatCompletionResponse };
+        const text = await readCompletionText(response, MAX_COMPLETION_BYTES);
+        return { ok: true, body: JSON.parse(text) as ChatCompletionResponse };
       }
 
-      const detail = (await response.text()).slice(0, 300);
-      lastError = `HTTP ${response.status}: ${detail}`;
-      const retryable = response.status === 429 || response.status >= 500;
-      if (!retryable || attempt === maxAttempts) {
-        return { ok: false, error: lastError, status: response.status };
-      }
-      const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
-      await new Promise((resolve) => setTimeout(resolve, retryAfter ?? 500 * 2 ** attempt));
+      const detail = (await readCompletionText(response, 1024, true)).slice(0, 300);
+      last = { ok: false, error: `HTTP ${response.status}: ${detail}`, status: response.status };
+      if (response.status !== 429 && response.status < 500) return last;
+      retryAfter = parseRetryAfter(response.headers.get("retry-after"));
     } catch (error) {
-      lastError = errorToString(error);
-      if (attempt === maxAttempts) return { ok: false, error: lastError };
-      await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+      last = { ok: false, error: errorToString(error) };
+      if (error instanceof CompletionTooLarge) return last;
+    }
+    const wait = retryAfter ?? 500 * 2 ** attempt + Math.floor(Math.random() * 250);
+    if (attempt === maxAttempts || signal.aborted || wait > MAX_PROVIDER_RETRY_DELAY_MS || performance.now() + wait >= deadline) break;
+    try {
+      await delay(wait, undefined, { signal });
+    } catch {
+      break;
     }
   }
 
-  return { ok: false, error: lastError };
+  return last;
 }
 
 /**

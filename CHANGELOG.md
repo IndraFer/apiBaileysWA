@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Keep unified send slots occupied until the transport settles. Report ambiguous timeouts as non-retryable and skip sending if a deadline expires during preflight.
+- Bound AI provider responses to 1 MiB and use a single deadline for each completion and its retries. Return a provider failure instead of waiting beyond the retry budget.
 
 ### Security
 

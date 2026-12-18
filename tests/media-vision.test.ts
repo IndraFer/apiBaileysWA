@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { generateAgentReply, type ResolvedAiConfig } from "@/services/aiAgent";
+import {
+  generateAgentReply,
+  requestPlainCompletion,
+  type ResolvedAiConfig,
+} from "@/services/aiAgent";
 import { extractMediaInfo, mediaDescriptor } from "@/services/inboundMedia";
 import { collectLinkContext, extractUrls } from "@/services/linkPreview";
 
@@ -53,6 +57,38 @@ test("links are extracted and private targets are refused without fetching", asy
   expect(extractUrls(["see https://example.com/a", "dummy"])).toEqual(["https://example.com/a"]);
   expect(await collectLinkContext(["http://127.0.0.1/private"])).toBe("");
   expect(await collectLinkContext(["no links here"])).toBe("");
+});
+
+test("provider stops reading oversized completion bodies and skips retries beyond the budget", async () => {
+  let attempts = 0;
+  let cancelled = false;
+  globalThis.fetch = (async (_url: string) => {
+    attempts++;
+    let chunks = 0;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (chunks++ === 8) controller.close();
+          else controller.enqueue(new Uint8Array(256 * 1024));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    );
+  }) as typeof fetch;
+  const request = () =>
+    requestPlainCompletion(baseAi, { system: "Fixture", user: "Fixture", timeoutMs: 200 });
+  expect(await request()).toMatchObject({ ok: false, error: expect.stringMatching(/size limit/i) });
+  expect(cancelled).toBe(true);
+  expect(attempts).toBe(1);
+
+  globalThis.fetch = (async (_url: string) => {
+    attempts++;
+    return new Response("busy", { status: 429, headers: { "Retry-After": "3" } });
+  }) as typeof fetch;
+  expect(await request()).toMatchObject({ ok: false, error: "HTTP 429: busy" });
+  expect(attempts).toBe(2);
 });
 
 test("vision request uses the vision model and image content", async () => {
