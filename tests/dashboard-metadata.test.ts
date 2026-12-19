@@ -28,7 +28,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
         'property="og:image:alt" content="Self-hosted messaging gateway with an unofficial integration for WhatsApp, AI routing, and a visual dashboard."',
       );
       expect(html).toContain(
-        'rel="icon" type="image/png" sizes="512x512" href="/dashboard/favico.png?v=2"',
+        'rel="icon" type="image/png" sizes="512x512" href="/dashboard/favicon.png"',
       );
       expect(html).toContain(`rel="canonical" href="${url}"`);
       expect(html).toContain(`property="og:image" content="${art}"`);
@@ -44,7 +44,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
     for (const [asset, width, height] of [
       ["open-graph.png?v=2", 1200, 630],
       ["apple-touch-icon.png?v=2", 180, 180],
-      ["favico.png?v=2", 512, 512],
+      ["favicon.png", 512, 512],
     ] as const) {
       const response = await app.request(`/dashboard/${asset}`);
       expect(response.status).toBe(200);

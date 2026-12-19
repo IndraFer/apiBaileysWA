@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Update the dashboard favicon and serve it as `favicon.png`.
+
 ### Fixed
 
 - Use the same Session dropdown and Create Key button for Session Keys and Global Send Keys. Only admins see Global Session in the dropdown.
