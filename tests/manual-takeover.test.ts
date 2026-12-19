@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import type { BaileysEventMap, ConnectionState, WAMessage } from "@whiskeysockets/baileys";
@@ -9,7 +9,10 @@ import config from "@/config";
 import dashboardApi from "@/dashboard/api";
 import agentRoutes from "@/routes/agent";
 import chatRoutes from "@/routes/chat";
+import groupRoutes from "@/routes/group";
+import messageRoutes from "@/routes/messages";
 import type { ResolvedSendMessageConfig } from "@/services/aiSendTool";
+import * as apiKeys from "@/services/apiKeys";
 import { deleteChatRoomWork, resetChatRoomWorkCache } from "@/services/chatRoomWork";
 import type { ConversationRouter, RouterGeneration } from "@/services/conversationRouter";
 import { clearTakeover } from "@/services/manualTakeover";
@@ -196,6 +199,191 @@ function fakeClock() {
   return { start, advance: (ms: number) => clock.mockReturnValue(start + ms) };
 }
 
+test.each(["unified", "chat-static", "chat-session"] as const)(
+  "%s REST send starts Human Pause only after success, without counting as a staff reply",
+  async (route) => {
+    const f = await fixture(routingOptions, true);
+    const clock = fakeClock();
+    const key = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({
+      id: f.id,
+      label: "OTP fixture",
+      role: "user",
+      sessions: [f.id],
+    });
+    const status = spyOn(connectionManager, "getSessionStatus").mockReturnValue({
+      exists: true,
+      connected: true,
+      user: null,
+      qrCode: null,
+    });
+    const exists = spyOn(connectionManager, "hasSession").mockReturnValue(true);
+    const registered = spyOn(f.session, "isOnWhatsApp").mockResolvedValue(true);
+    const transport = spyOn(f.socket, "sendMessage");
+    cleanup.push(() => {
+      key.mockRestore();
+      status.mockRestore();
+      exists.mockRestore();
+      registered.mockRestore();
+    });
+    const send = () => {
+      const receiver = "628111001001";
+      const otp = "Your verification code is 123456";
+      const init = (body: object) => ({
+        method: "POST",
+        headers: { Authorization: "Bearer otp-fixture", "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const env = { incoming: { socket: { remoteAddress: "192.0.2.42" } } };
+      return route === "unified"
+        ? messageRoutes.request("/", init({ receiver, messages: otp }), env)
+        : chatRoutes.request(
+            route === "chat-static" ? "/send" : `/${f.id}/send`,
+            init({ receiver, message: { text: otp }, sessionId: f.id }),
+            env,
+          );
+    };
+
+    await f.receive(message(lid));
+    expect(f.session.aiPending).toBe(1);
+    transport.mockRejectedValueOnce(new Error("Fixture send failed"));
+    expect((await send()).status).toBeGreaterThanOrEqual(500);
+    expect(f.session.humanOwnedUntil(lid)).toBe(0);
+    expect(f.session.aiPending).toBe(1);
+
+    expect((await send()).status).toBe(200);
+    expect(f.sent).toEqual([phone]);
+    expect(f.session.humanOwnedUntil(lid)).toBe(clock.start + humanIdleMs);
+    expect(f.session.humanOwnedUntil(other)).toBe(0);
+    expect(f.session.aiPending).toBe(0);
+    await f.receive(message(lid, { conversation: "During pause" }));
+    expect(f.session.aiPending).toBe(0);
+    expect(f.sent).toEqual([phone]);
+    clock.advance(humanIdleMs);
+    await f.flush(lid);
+    expect(f.generate).not.toHaveBeenCalled();
+    await f.receive(message(lid, { conversation: "Fresh after pause" }));
+    await f.flush(lid);
+    expect(f.generate.mock.calls.map(([input]) => input.texts)).toEqual([["Fresh after pause"]]);
+    expect(f.sent).toEqual([phone, lid]);
+    expect(f.session.humanOwnedUntil(phone)).toBe(0);
+
+    f.session.requestHandover(phone);
+    expect((await send()).status).toBe(200);
+    const rooms = (await (await f.dashboard()).json()).roomState;
+    expect(rooms[phone].handover.status).toBe("needs_human");
+  },
+);
+
+test("a legacy group REST send pauses only the destination room", async () => {
+  const f = await fixture(routingOptions);
+  const clock = fakeClock();
+  const exists = spyOn(connectionManager, "hasSession").mockReturnValue(true);
+  const key = spyOn(apiKeys, "findApiKeyByToken").mockResolvedValue({
+    id: f.id,
+    label: "Group fixture",
+    role: "user",
+    sessions: [f.id],
+  });
+  cleanup.push(() => {
+    exists.mockRestore();
+    key.mockRestore();
+  });
+  const group = "120363312345678901@g.us";
+  const response = await groupRoutes.request(`/${f.id}/send`, {
+    method: "POST",
+    headers: { Authorization: "Bearer group-fixture", "Content-Type": "application/json" },
+    body: JSON.stringify({ receiver: group, message: { text: "Group announcement" } }),
+  });
+  expect(response.status).toBe(200);
+  expect(f.sent).toEqual([group]);
+  expect(f.session.humanOwnedUntil(group)).toBe(clock.start + humanIdleMs);
+  expect(f.session.humanOwnedUntil(phone)).toBe(0);
+});
+
+test.each(["deliver", "cancel"])("internal AI signals typing only after batch idle (%s)", async (outcome) => {
+  const f = await fixture({
+    ...routingOptions,
+    ai: {
+      enabled: true,
+      mode: "always",
+      driver: "openai",
+      credentials: 'plain:{"apiKey":"fixture-key"}',
+      model: "fixture",
+    },
+    autoMarkOnline: true,
+    simulateTyping: true,
+    routing: { ...routingOptions.routing, batchIdleMs: 1_000 },
+  });
+  const cleared = Promise.withResolvers<void>();
+  const presence = spyOn(f.session, "sendPresenceUpdate").mockImplementation(async (type) => {
+    if (type === "paused") cleared.resolve();
+  });
+  const random = spyOn(Math, "random").mockReturnValue(0.75);
+  const humanize = { ...config.humanize };
+  Object.assign(config.humanize, {
+    thinkMinMs: 0,
+    presenceStartMinMs: 0,
+    presenceStartMaxMs: 0,
+    typingProportional: false,
+    globalPacingMinMs: 0,
+  });
+  const simulation = { ...config.simulation };
+  Object.assign(config.simulation, { typingDelayMinMs: 0, typingDelayMaxMs: 0 });
+  cleanup.push(() => {
+    random.mockRestore();
+    Object.assign(config.humanize, humanize);
+    Object.assign(config.simulation, simulation);
+  });
+  const started = Promise.withResolvers<void>();
+  const model = Promise.withResolvers<RouterGeneration>();
+  const delivered = Promise.withResolvers<void>();
+  f.generate.mockImplementationOnce(() => {
+    started.resolve();
+    return model.promise;
+  });
+  const send = f.socket.sendMessage;
+  spyOn(f.socket, "sendMessage").mockImplementation(async (...args) => {
+    const sent = await send(...args);
+    delivered.resolve();
+    return sent;
+  });
+
+  jest.useFakeTimers();
+  try {
+    await f.receive(message(phone));
+    // 1,000 ms with this random draw becomes 1,125 ms.
+    jest.advanceTimersByTime(1_124);
+    expect(f.generate).not.toHaveBeenCalled();
+    expect(presence).not.toHaveBeenCalled();
+    expect(f.sent).toEqual([]);
+    jest.advanceTimersByTime(1);
+    await started.promise;
+    await Promise.resolve();
+    expect(presence.mock.calls).toEqual([["available", phone], ["composing", phone]]);
+    expect(f.sent).toEqual([]);
+    if (outcome === "cancel") {
+      f.session.pauseForHumanActivity(phone);
+      await cleared.promise;
+    }
+  } finally {
+    jest.useRealTimers();
+    model.resolve({ ok: true, text: "AI reply" });
+  }
+  const burst: Parameters<BaileysConnection["sendPresenceUpdate"]>[] = [
+    ["available", phone],
+    ["composing", phone],
+    ["paused", phone],
+  ];
+  if (outcome === "deliver") {
+    await delivered.promise;
+    expect(presence.mock.calls).toEqual([...burst, ...burst]);
+  } else {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.sent).toEqual([]);
+    expect(presence.mock.calls).toEqual(burst);
+  }
+});
+
 function operatorMessage(jid: string): WAMessage {
   const manual = message(jid, { conversation: "Operator on phone or Web" });
   manual.key.fromMe = true;
@@ -316,7 +504,7 @@ test("dashboard reply suppresses both addresses before routing, without answerin
   expect(f.sent).toEqual([phone]);
 });
 
-test("an API send echo does not trigger the human idle timer even before the send returns", async () => {
+test("an internal AI send echo does not start Human Pause before or after send", async () => {
   const f = await fixture(routingOptions);
   const transport = spyOn(f.socket, "sendMessage").mockImplementation(
     async (jid, _message, options) => {
@@ -326,7 +514,7 @@ test("an API send echo does not trigger the human idle timer even before the sen
       return { key: { id: echo.key.id } };
     },
   );
-  await f.session.sendMessage(phone, { text: "Transactional send" });
+  await f.session.sendAutomaticMessage(phone, { text: "Internal AI reply" });
   expect(transport).toHaveBeenCalledTimes(1);
   expect(f.session.humanOwnedUntil(lid)).toBe(0);
   await f.receive(message(lid));
@@ -397,9 +585,7 @@ test("handover survives the reminder and a reload, requires resolution, and does
   expect(await roomStatus()).toBeUndefined();
   expect(f.generate).not.toHaveBeenCalled();
   expect(f.sent).toEqual([lid]);
-  expect(() => f.session.assertAgentTurnAllowed(phone, clock.start)).toThrow();
   clock.advance(handoffPauseMs + 1_000);
-  expect(() => f.session.assertAgentTurnAllowed(phone, Date.now())).not.toThrow();
   const delayed = message(lid, { conversation: "Stamped in the resolution second" });
   delayed.messageTimestamp = (clock.start + handoffPauseMs) / 1000;
   await f.receive(delayed);
@@ -598,8 +784,9 @@ test("the AI send tool refuses automation from or into a held room", async () =>
   expect(f.sent).toEqual([other]);
 });
 
-test("agent replies with a bare number are refused while the room is held", async () => {
-  const f = await fixture();
+test("external agent sends immediately, drops stale internal work and renews Human Pause", async () => {
+  const f = await fixture(routingOptions);
+  const clock = fakeClock();
   const enabled = spyOn(connectionManager, "hasSession").mockReturnValue(true);
   const exists = spyOn(f.session, "isOnWhatsApp").mockResolvedValue(true);
   const tokens = config.ai.replyTokens;
@@ -621,43 +808,60 @@ test("agent replies with a bare number are refused while the room is held", asyn
   expect((await reply(phone, undefined, "other-session")).status).toBe(401);
   expect(enabled).not.toHaveBeenCalled();
   expect(exists).not.toHaveBeenCalled();
-  await f.takeover();
-  expect((await reply()).status).toBe(409);
-  expect((await reply(lid)).status).toBe(409);
+  exists.mockResolvedValueOnce(false);
+  expect((await reply()).status).toBe(400);
   expect(f.sent).toEqual([]);
-  await f.takeover("DELETE");
 
-  // The hold can start after the first guard while the phone lookup awaits.
   const started = Promise.withResolvers<void>();
-  const registration = Promise.withResolvers<boolean>();
-  exists.mockImplementationOnce(() => {
+  const model = Promise.withResolvers<RouterGeneration>();
+  f.generate.mockImplementationOnce(() => {
     started.resolve();
-    return registration.promise;
+    return model.promise;
   });
-  const pending = reply();
+  await f.receive(message(lid));
+  const internal = f.flush(lid);
   try {
     await started.promise;
-    await f.takeover();
+    expect((await reply()).status).toBe(200);
   } finally {
-    registration.resolve(true);
+    model.resolve({ ok: true, text: "Stale internal reply" });
+    await internal;
   }
-  expect((await pending).status).toBe(409);
-  expect(f.sent).toEqual([]);
-
-  await f.takeover("DELETE");
-  expect((await reply()).status).toBe(200);
   expect(f.sent).toEqual([phone]);
+  const until = clock.start + humanIdleMs;
+  expect(f.session.humanOwnedUntil(lid)).toBe(until);
 
-  const clock = fakeClock();
+  clock.advance(1_000);
+  spyOn(f.socket, "sendMessage").mockRejectedValueOnce(new Error("Fixture transport failed"));
+  expect((await reply(lid)).status).toBe(400);
+  expect(f.session.humanOwnedUntil(lid)).toBe(until);
+  expect((await reply()).status).toBe(200);
+  clock.advance(2_000);
+  expect((await reply()).status).toBe(200);
+  expect(f.session.humanOwnedUntil(lid)).toBe(Date.now() + humanIdleMs);
+  expect(f.session.humanOwnedUntil(other)).toBe(0);
+
+  clock.advance(humanIdleMs + 1_000);
+  await f.receive(message(lid));
+  expect(f.session.aiPending).toBe(0);
+  expect(f.sent).toEqual([phone, phone, phone]);
+  await f.takeover();
+  for (let n = 0; n < 3; n++) expect((await reply(lid)).status).toBe(200);
+  expect(f.session.takeoverUntil(phone)).toBeGreaterThan(Date.now());
+  await f.takeover("DELETE");
+
   const handover = f.session.requestHandover(phone);
-  const during = await reply(lid, clock.start);
-  expect(during.status).toBe(409);
-  expect((await during.json()).data.humanOwnedUntil).toBeNull();
-  clock.advance(1000);
+  for (let n = 0; n < 4; n++) expect((await reply(lid, clock.start)).status).toBe(200);
+  const rooms = (await (await f.dashboard()).json()).roomState;
+  expect(rooms[phone].handover.status).toBe("needs_human");
+  await f.receive(message(lid));
+  expect(f.session.aiPending).toBe(0);
+  expect(f.generate).toHaveBeenCalledTimes(1);
+  expect(f.sent).toEqual([...Array(3).fill(phone), ...Array(7).fill(lid)]);
+
+  clock.advance(2_000);
   expect(f.session.resolveHandover(phone, handover.requestedAt)).toBe(true);
-  clock.advance(2000);
-  expect((await reply(lid)).status).toBe(409);
-  expect((await reply(lid, clock.start)).status).toBe(409);
-  expect((await reply(lid, Date.now())).status).toBe(200);
-  expect(f.sent).toEqual([phone, lid]);
+  expect((await reply(lid, clock.start)).status).toBe(200);
+  expect(f.sent).toHaveLength(11);
+  expect(f.session.humanOwnedUntil(lid)).toBe(Date.now() + humanIdleMs);
 });

@@ -584,8 +584,14 @@ configured SearXNG connection. Incoming link previews are off by default;
 >   (reset on every new message), capped by `ROUTING_BATCH_MAX_WAIT_MS` from the
 >   first message and by `ROUTING_MAX_BATCH_MESSAGES`. One idle window → one
 >   prompt → one reply.
-> - After human activity the conversation stays human-owned for
->   `ROUTING_HUMAN_IDLE_MS`; messages received during the hold are not replayed.
+> - During the randomized batch idle, the gateway does not signal online or typing
+>   for that reply. If enabled, it can signal once internal AI generation starts
+>   and while simulating typing before send.
+> - Human activity and successful REST sends of chat messages, including external
+>   agent replies, start or renew **Human Pause** (`ROUTING_HUMAN_IDLE_MS`) for the
+>   destination chat. This suppresses pending gateway replies, not REST sends.
+>   Messages received during the pause are not replayed. REST sends do not count
+>   as staff handover activity. Gateway-generated replies do not renew the timer.
 > - Exactly one timer is armed per conversation; a stale timer can never fire a
 >   reply (epoch guard), so there is no periodic polling.
 
@@ -599,7 +605,7 @@ POST /chats/:sessionId/handoff
 ```
 
 The chat moves to the top of **Chat Rooms** as **Needs Human**. The hold survives
-restart and blocks AI replies and static fallback until staff select
+restart and blocks gateway-initiated AI replies and static fallback until staff select
 **Resolve & Resume AI** or the handover qualifies for auto-resume. Taking over
 or successfully replying changes the status to **Human Handling**, not back to AI.
 A customer follow-up after a staff reply shows **Waiting for Staff**. Opening the
@@ -643,7 +649,7 @@ for staff appear first, then pinned chats, then the rest by latest activity.
 
 #### Manual takeover
 
-An operator can hold a conversation outright, so the AI never answers it:
+An operator can hold the gateway's automatic replies for a conversation:
 
 ```text
 POST   /dashboard/api/sessions/:id/chats/:jid/takeover   { "hours": 24 }
@@ -658,23 +664,23 @@ staff after a deploy.
 
 #### Agent replies (webhook driver)
 
-With `ai.driver = "webhook"` the inbound event is handed to an external agent.
-That agent must answer through a route that re-checks ownership at send time:
+With `ai.driver = "webhook"`, the gateway dispatches eligible events to an external
+agent. The dispatch payload advertises this session-scoped reply endpoint:
 
 ```text
 POST /agent/:sessionId/reply      Authorization: Bearer <session reply token>
 ```
 
-It answers `409` with `{ humanOwned: true, humanOwnedUntil }` while a human owns
-the conversation (`humanOwnedUntil: null` for an open handover). After a handover
-resolves, include `sourceTimestamp` in the reply body: copy the inbound agent
-payload's `timestamp` (epoch milliseconds), not the current time. Replies with
-missing or older timestamps are refused for recently resolved rooms. The
-endpoint is disabled (`404`) when no reply tokens are configured. It rejects a
-reply token presented for another session (`401`). This is deliberately separate
-from `/chats/:sessionId/send`: blocking the generic send
-route during a takeover would also block legitimate transactional traffic, which
-cannot be told apart from an agent reply.
+**Human Pause**, **Take Over**, and **Request Human** still govern whether the
+gateway initiates an automatic reply or dispatches a new AI event. They do not
+block a valid send request on this endpoint or on the general-purpose REST send
+routes. The agent owns its reply policy, including whether to discard a stale
+reply. The gateway no longer uses `sourceTimestamp` to reject a send during or
+after handover. Each successful agent chat message starts or renews Human Pause
+for the gateway without holding the API request or claiming the handover.
+
+The endpoint is disabled (`404`) when no reply tokens are configured. It rejects
+a reply token presented for another session (`401`).
 
 > **Credential migration required.** Remove and rotate the former `AI_SERVICE_TOKEN`.
 > Set `AI_AGENT_REPLY_TOKENS` to a JSON object mapping each stable session ID
@@ -686,24 +692,6 @@ cannot be told apart from an agent reply.
 > session override. `AI_AGENT_URL` and the exact URLs in `AI_AGENT_ALLOWED_URLS`
 > are approved targets; an existing unapproved override stops dispatching until
 > it is approved or cleared.
->
-> **Reply endpoint migration.** The takeover check applies only to agents that call
-> this endpoint. An existing agent that keeps posting to
-> `/chats/:sessionId/send` still replies during a human takeover — that route
-> stays open for business traffic and cannot distinguish the two.
->
-> A debug line (`LOG_LEVEL=debug`) marks any message that reaches the generic
-> route while the conversation is human-owned. It is an activity signal, not
-> attribution: a business notification produces the same line as an un-migrated
-> agent.
->
-> Checking the endpoint the agent is **configured** to call establishes its
-> migration status — whether it *can* be the sender of such a line — but it does
-> not identify the sender of a particular entry. If the agent still uses the
-> generic route, its messages are indistinguishable from business traffic in the
-> log. Per-message attribution would need the caller to identify itself, which
-> this API does not ask for. The dispatch payload advertises `reply.endpoint`; use
-> that endpoint and preserve the inbound `timestamp` as `sourceTimestamp`.
 
 #### Prompt-injection & abuse control
 

@@ -6,11 +6,10 @@ import type {
   WAMessage,
 } from "@whiskeysockets/baileys";
 import { Hono } from "hono";
-import { BaileysNotConnectedError, HumanTakeoverError } from "@/baileys/connection";
+import { BaileysNotConnectedError } from "@/baileys/connection";
 import connectionManager from "@/baileys/connectionManager";
 import { downloadMediaFromMessages } from "@/baileys/helpers/downloadMedia";
 import type { BroadcastMessage } from "@/baileys/types";
-import logger from "@/lib/logger";
 import { error, success } from "@/lib/response";
 import { authMiddleware } from "@/middleware/auth";
 import { bulkRateLimit, sendRateLimit } from "@/middleware/rateLimit";
@@ -127,29 +126,6 @@ chatRoutes.post("/:sessionId/send", sessionValidator, sendRateLimit, async (c) =
   const { receiver, message, isGroup, quoted } = parsed.data;
 
   try {
-    // This route cannot distinguish an agent reply from a business send, so it
-    // is not blocked during a takeover. Log it: an agent still calling this
-    // route instead of /agent/:sessionId/reply is the one case that bypasses a
-    // human claim, and this is how an operator can find it.
-    try {
-      const session = connectionManager.getSession(sessionId);
-      const jid = receiver.includes("@")
-        ? receiver
-        : isGroup
-          ? formatGroup(receiver)
-          : formatPhone(receiver);
-      session.assertAutomationAllowed(jid);
-    } catch (err) {
-      if (err instanceof HumanTakeoverError) {
-        logger.debug(
-          "[Send] %s is human-owned but a message arrived on the generic route; webhook agents should use /agent/%s/reply",
-          receiver,
-          sessionId,
-        );
-      }
-      // The send below reports connection or transport errors.
-    }
-
     const result = await sendMessageHandler(sessionId, { receiver, message, isGroup, quoted });
 
     return success(

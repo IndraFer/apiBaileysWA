@@ -1165,12 +1165,7 @@ export class BaileysConnection {
     }
     const staticCandidates: WAMessage[] = [];
     for (const batch of rooms.values()) {
-      if (this.enqueueForAi(batch)) {
-        // The model call can take seconds; show activity instead of silence.
-        void this.signalAiWorking(batch[batch.length - 1]);
-      } else {
-        staticCandidates.push(...batch);
-      }
+      if (!this.enqueueForAi(batch)) staticCandidates.push(...batch);
     }
     return staticCandidates;
   }
@@ -1435,13 +1430,50 @@ export class BaileysConnection {
     const stop = () => stopped.resolve(suppressed);
     this.activeAiTurns.set(jid, stop);
     const isCurrent = () => this.activeAiTurns.get(jid) === stop;
+    // Presence starts when the debounced batch begins generation, never at enqueue.
+    let generating = true;
+    const canSignal = () =>
+      generating && isCurrent() && !this.humanOwnedUntil(jid) && !this.handoverFor([jid]).active;
+    const driver = this.options.ai?.driver ?? config.ai.driver;
+    const typing = driver === "openai" ? this.signalAiWorking(jid, canSignal) : undefined;
     try {
-      // Free the router immediately when a human answers. The old provider
-      // request may still finish, but it must not block or answer a later turn.
-      const result = await Promise.race([this.generateAiReply(input, isCurrent), stopped.promise]);
+      // Stop waiting for a superseded provider request and clear its indicator.
+      const result = await Promise.race([this.generateAiReply(input, isCurrent), stopped.promise])
+        .finally(async () => {
+          generating = false;
+          if (typing && (await typing)) {
+            await this.sendPresenceUpdate("paused", jid).catch(() => undefined);
+          }
+        });
       return isCurrent() ? result : suppressed;
     } finally {
       if (isCurrent()) this.activeAiTurns.delete(jid);
+    }
+  }
+
+  private async signalAiWorking(jid: string, isCurrent: () => boolean): Promise<boolean> {
+    if (!(this.options.simulateTyping ?? config.simulation.typingBeforeSend) || !isCurrent()) {
+      return false;
+    }
+    try {
+      if (this.options.autoMarkOnline ?? config.simulation.autoMarkOnline) {
+        await this.sendPresenceUpdate("available", jid);
+        const hz = config.humanize;
+        const gap = distributedDelay(
+          hz.delayDistribution,
+          hz.presenceStartMinMs,
+          hz.presenceStartMaxMs,
+        );
+        if (gap > 0 && isCurrent()) await delay(gap);
+      }
+      if (!isCurrent()) return false;
+      await this.safeSocket().presenceSubscribe(jid);
+      if (!isCurrent()) return false;
+      await this.sendPresenceUpdate("composing", jid);
+      return true;
+    } catch (error) {
+      logger.debug("[%s] AI typing signal skipped: %s", this.sessionId, errorToString(error));
+      return false;
     }
   }
 
@@ -1467,9 +1499,7 @@ export class BaileysConnection {
           conversationId: input.conversationId,
           texts: input.texts,
           timestamp: Date.now(),
-          // Agent replies go through a token-scoped route that re-checks
-          // ownership at send time; the generic send route cannot distinguish
-          // an agent from a business message.
+          // Agent deliveries use a separate, session-scoped credential.
           reply: { endpoint: `/agent/${this.sessionId}/reply` },
           humanOwned: this.humanOwnedUntil(input.conversationId) > Date.now(),
           humanOwnedUntil: this.humanOwnedUntil(input.conversationId) || null,
@@ -1634,34 +1664,6 @@ export class BaileysConnection {
   private stopDigestSweep(): void {
     if (this.digestTimer) clearInterval(this.digestTimer);
     this.digestTimer = null;
-  }
-
-  /**
-   * Show "composing" while the reply is being generated. Read receipts are
-   * already handled earlier when auto-read is enabled; this only removes the
-   * silent gap between receiving a message and sending the answer.
-   */
-  private async signalAiWorking(message: WAMessage | undefined): Promise<void> {
-    const jid = message?.key.remoteJid;
-    if (!jid) return;
-    if (!(this.options.simulateTyping ?? config.simulation.typingBeforeSend)) return;
-
-    try {
-      if (this.options.autoMarkOnline ?? config.simulation.autoMarkOnline) {
-        const hz = config.humanize;
-        await this.sendPresenceUpdate("available", jid);
-        const startGap = distributedDelay(
-          hz.delayDistribution,
-          hz.presenceStartMinMs,
-          hz.presenceStartMaxMs,
-        );
-        if (startGap > 0) await delay(startGap);
-      }
-      await this.safeSocket().presenceSubscribe(jid);
-      await this.sendPresenceUpdate("composing", jid);
-    } catch (error) {
-      logger.debug("[%s] Typing signal skipped: %s", this.sessionId, errorToString(error));
-    }
   }
 
   /** True when the group digest is enabled for this session. */
@@ -2050,14 +2052,6 @@ export class BaileysConnection {
     if (until > Date.now()) throw new HumanTakeoverError(until);
   }
 
-  assertAgentTurnAllowed(jid: string, sourceTimestamp?: number): void {
-    this.assertAutomationAllowed(jid);
-    const { resolvedAt } = this.handoverFor([jid]);
-    if (resolvedAt > 0 && (sourceTimestamp === undefined || sourceTimestamp <= resolvedAt)) {
-      throw new HumanTakeoverError(null, "Reply does not belong to a fresh turn after handover");
-    }
-  }
-
   async sendAutomaticMessage(
     receiver: string,
     message: AnyMessageContent,
@@ -2099,6 +2093,8 @@ export class BaileysConnection {
     options?: {
       quoted?: WAMessage;
       simulateTyping?: boolean;
+      /** The caller records the pause and staff activity separately. */
+      pauseReplies?: false;
       automaticFor?: string;
       automaticStartedAt?: number;
     },
@@ -2229,12 +2225,28 @@ export class BaileysConnection {
       });
       recordSendSample(Date.now() - sendStartedAt, true);
       this.rememberApiSent(sent?.key?.id);
+      if (sent && !options?.automaticFor && options?.pauseReplies !== false && !("react" in message)) {
+        this.pauseRepliesAfterSend(receiver, sent);
+      }
       return sent;
     } catch (error) {
       recordSendSample(Date.now() - sendStartedAt, false);
       if (errorToString(error).toLowerCase().includes("timeout")) recordSendTimeout();
       throw error;
     }
+  }
+
+  private pauseRepliesAfterSend(receiver: string, sent: WAMessage): void {
+    const jid = jidNormalizedUser(receiver);
+    if (!isChatRoomJid(jid)) return;
+    const { humanIdleMs } = resolveRoutingConfig(this.options.routing);
+    if (humanIdleMs <= 0) return;
+    // Transactional sends silence gateway replies without claiming a staff handover.
+    this.pauseAutomation(
+      [jid, ...this.messageRoomJids(sent)],
+      Date.now() + humanIdleMs,
+      "human_active",
+    );
   }
 
   async sendMessageWithDelay(receiver: string, message: AnyMessageContent, delayMs = 1000) {

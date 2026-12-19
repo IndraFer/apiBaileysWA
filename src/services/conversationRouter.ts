@@ -6,9 +6,8 @@
  * 1. Debounce — inbound texts are collected and forwarded once the chat has
  *    been idle for `batchIdleMs`, capped by `batchMaxWaitMs` from the first
  *    message and by `maxBatchMessages`. A new message resets the idle timer.
- * 2. Human pause — after human activity the conversation stays human-owned
- *    until `pausedUntil`. Messages keep accumulating meanwhile; when the pause
- *    expires the backlog is flushed as a single prompt.
+ * 2. Human pause — the gateway drops pending work for the conversation and
+ *    does not enqueue inbound messages received during the pause.
  *
  * There is exactly one armed timer per conversation. `epoch` invalidates timers
  * from a previous state, so a stale callback can never fire a reply.
@@ -223,6 +222,10 @@ export class ConversationRouter {
       const routing = this.options.getRouting();
       state.idleMs = humanIdleMs(routing.batchIdleMs);
       this.arm(conversationId, Date.now() + state.idleMs);
+    } else if (state.mutedUntil > Date.now()) {
+      this.arm(conversationId, state.mutedUntil);
+    } else if (!state.flushing) {
+      this.conversations.delete(conversationId);
     }
   }
 
@@ -241,6 +244,8 @@ export class ConversationRouter {
     state.lastMessage = null;
     state.firstAt = 0;
     state.epoch += 1;
+    const expiresAt = Math.max(state.pausedUntil, state.mutedUntil);
+    if (expiresAt > Date.now()) this.arm(conversationId, expiresAt);
   }
 
   /** Drop all timers and pending state (session shutdown). */
@@ -307,7 +312,9 @@ export class ConversationRouter {
       state.timer = null;
     }
     if (state.texts.length === 0) {
-      this.conversations.delete(conversationId);
+      const expiresAt = Math.max(state.pausedUntil, state.mutedUntil);
+      if (expiresAt > Date.now()) this.arm(conversationId, expiresAt);
+      else this.conversations.delete(conversationId);
       return;
     }
     if (state.pausedUntil > Date.now()) {
@@ -389,7 +396,8 @@ export class ConversationRouter {
       );
     } finally {
       state.flushing = false;
-      if (state.texts.length === 0 && state.pausedUntil <= Date.now()) {
+      if (state.texts.length === 0 && Math.max(state.pausedUntil, state.mutedUntil) <= Date.now()) {
+        if (state.timer) clearTimeout(state.timer);
         this.conversations.delete(conversationId);
       }
     }

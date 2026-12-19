@@ -2001,6 +2001,7 @@ dashboardApi.post("/sessions/:sessionId/chats/send-text", async (c) => {
       },
       {
         simulateTyping: false,
+        pauseReplies: false,
       },
     );
 
