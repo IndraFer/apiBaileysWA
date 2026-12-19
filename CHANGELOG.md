@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Show managers' REST API access as Limited in the dashboard permission matrix and explain the session scope. Backend permissions are unchanged.
+
 ## [4.0.1] - 2026-12-18
 
 ### Changed

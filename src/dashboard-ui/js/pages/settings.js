@@ -91,7 +91,15 @@
         ["Memory", perm("allow"), perm("allow"), perm("deny")],
         ["Data Migrations", perm("allow"), perm("deny"), perm("deny")],
         ["Webhooks", perm("allow"), perm("allow"), perm("deny")],
-        ["REST API", perm("allow"), perm("allow"), perm("deny")],
+        [
+          "REST API",
+          perm("allow"),
+          perm(
+            "limited",
+            "Manage API keys for assigned or owned sessions. If granted All Sessions, you can manage per-session keys for any session. Global keys are admin-only.",
+          ),
+          perm("deny"),
+        ],
         ["Events", perm("allow"), perm("allow"), perm("deny")],
         [
           "Settings",
