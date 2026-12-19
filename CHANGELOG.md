@@ -6,9 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-19
+
+### Upgrade notes
+
+- **External agents:** The reply API no longer rejects sends based on a gateway handover or the turn's `sourceTimestamp`. If your agent relied on these rejections, enforce its hold and stale-reply policy before upgrading. Existing per-session reply tokens remain valid.
+- **REST senders:** Existing Session Keys stay pinned to their current sender. Global Send Keys are opt-in; send with exactly one `sessionId` or exact, unique `sessionName`.
+
+### Added
+
+- Let administrators create Global Send Keys for unified send. Each request must select a sender by stable session ID or exact, unique name. Show session IDs in the Sessions list. Managers can see activity for their sessions as **Global API**, without the global key's identity or request details.
+
+### Changed
+
+- Let authenticated external agent replies send during Human Pause, Take Over, and Request Human. These holds still apply to gateway-initiated replies. The agent reply route no longer uses `sourceTimestamp` to reject requests after handover; external agents own that decision.
+
 ### Fixed
 
-- Show managers' REST API access as Limited in the dashboard permission matrix and explain the session scope. Backend permissions are unchanged.
+- Start or renew the gateway's Human Pause after a successful REST chat send, including external agent replies. Drop pending internal replies without counting the send as staff activity, blocking later REST sends, or letting gateway-generated replies renew the timer.
+- Do not signal online or typing during AI batch idle. Keep optional presence during internal reply generation and typing simulation before delivery.
+- Show managers' REST API access as Limited in the dashboard permission matrix and explain the session scope.
 
 ## [4.0.1] - 2026-12-18
 
