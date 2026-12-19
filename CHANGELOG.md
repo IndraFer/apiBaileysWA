@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the same Session dropdown and Create Key button for Session Keys and Global Send Keys. Only admins see Global Session in the dropdown.
+
 ## [4.1.0] - 2026-12-19
 
 ### Upgrade notes

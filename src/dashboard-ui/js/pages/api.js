@@ -1,11 +1,14 @@
 /** REST API page: scoped API keys and the inbound request audit log. */
 (() => {
+  // Cannot collide with a session ID or replace the dashboard's active session.
+  const GLOBAL_SESSION = "scope:global-send";
   const state = {
     keys: [],
     logs: [],
     sessions: [],
     timer: null,
     creating: false,
+    canCreateGlobal: false,
   };
 
   const esc = (value) => window.UI.escapeHtml(value);
@@ -48,44 +51,50 @@
     return used;
   }
 
-  function refreshSessionOptions() {
+  function updateCreateForm() {
     const select = document.getElementById("key-session");
     const button = document.getElementById("btn-create-key");
+    const help = document.getElementById("key-session-help");
+    if (!select || !button || !help) return;
+    button.disabled = state.creating || !select.value;
+    help.textContent =
+      select.value === GLOBAL_SESSION
+        ? "Use this key for unified send. Each request must specify a session ID or its exact, unique name."
+        : "A Session Key is bound to one session. Sessions that already have a key are not listed.";
+  }
+
+  function refreshSessionOptions() {
+    const select = document.getElementById("key-session");
     if (!select) return;
 
-    if (state.sessions.length === 0) {
-      window.UI.setHtml(select, '<option value="">No connected session</option>');
-      if (button) button.disabled = true;
-      return;
-    }
-
+    const previous = select.value;
     const used = boundSessions();
     const available = state.sessions.filter(({ sessionId }) => !used.has(sessionId));
-    if (available.length === 0) {
-      window.UI.setHtml(select, '<option value="">All sessions already have a key</option>');
-      if (button) button.disabled = true;
-      return;
+    const placeholder =
+      available.length || state.canCreateGlobal
+        ? "Select a session…"
+        : state.sessions.length
+          ? "All sessions already have a key"
+          : "No session available";
+    const options = [`<option value="" disabled>${placeholder}</option>`];
+    if (state.canCreateGlobal) {
+      options.push(`<option value="${GLOBAL_SESSION}">Global Session</option>`);
     }
+    for (const session of available) {
+      options.push(
+        `<option value="${esc(session.sessionId)}">${esc(UI.sessionLabel(session, state.sessions))}</option>`,
+      );
+    }
+    UI.setHtml(select, options.join(""));
 
-    window.UI.setHtml(
-      select,
-      ['<option value="">Select a session…</option>']
-        .concat(
-          available.map(
-            (session) =>
-              `<option value="${esc(session.sessionId)}">${esc(UI.sessionLabel(session, state.sessions))}</option>`,
-          ),
-        )
-        .join(""),
-    );
     const preferred = window.App?.getSelectedSessionId?.();
-    if (available.some(({ sessionId }) => sessionId === preferred)) select.value = preferred;
-    else {
-      select.value = available[0].sessionId;
-      window.App?.setSelectedSessionId?.(select.value);
+    const validSession = (id) => available.some(({ sessionId }) => sessionId === id);
+    if ((state.canCreateGlobal && previous === GLOBAL_SESSION) || validSession(previous)) {
+      select.value = previous;
+    } else {
+      select.value = (validSession(preferred) ? preferred : available[0]?.sessionId) || "";
     }
-    select.onchange = () => window.App?.setSelectedSessionId?.(select.value);
-    if (button) button.disabled = false;
+    updateCreateForm();
   }
 
   async function loadSessions() {
@@ -230,32 +239,42 @@
     );
   }
 
-  async function createKey(global = false) {
+  async function createKey(event) {
+    event.preventDefault();
     if (state.creating) return;
-    const label = document.getElementById("key-label").value.trim();
-    const session = document.getElementById("key-session").value;
+    const form = event.currentTarget;
+    const input = form.querySelector("#key-label");
+    const label = input.value.trim();
+    const session = form.querySelector("#key-session").value;
+    const global = session === GLOBAL_SESSION;
 
     if (label.length < 2) {
       window.Toast.error("Label must be at least 2 characters");
       return;
     }
-    if (!global && !session) {
+    if (!session || (global && !state.canCreateGlobal)) {
       window.Toast.error("Select the session this key may send from");
       return;
     }
 
-    const button = document.getElementById(global ? "btn-create-global-key" : "btn-create-key");
+    const button = form.querySelector("#btn-create-key");
     const original = button.textContent;
     state.creating = true;
     button.disabled = true;
     button.textContent = "Creating...";
     let result;
     try {
-      result = await window.API.post("/api-keys", global ? { label, scope: "global-send" } : { label, session });
+      result = await window.API.post(
+        "/api-keys",
+        global ? { label, scope: "global-send" } : { label, session },
+      );
+    } catch {
+      window.Toast.error("Could not confirm key creation. Refresh the key list before retrying.");
+      return;
     } finally {
       state.creating = false;
-      button.disabled = false;
       button.textContent = original;
+      updateCreateForm();
     }
 
     if (!result.success) {
@@ -285,7 +304,7 @@
       }
     });
 
-    document.getElementById("key-label").value = "";
+    input.value = "";
     loadKeys();
   }
 
@@ -444,6 +463,7 @@
       } catch {
         // The server checks the current role independently.
       }
+      state.canCreateGlobal = admin;
       window.UI.setHtml(
         container,
         `
@@ -455,23 +475,23 @@
           <button class="btn btn-outline btn-sm" id="btn-integration">Integration Snippet</button>
         </div>
 
-        <div class="card">
+        <form id="create-key-form" class="card">
           <h3 class="u-mt-0">Create API Key</h3>
           <div class="u-row-create">
             <div class="form-group u-mb-0">
               <label for="key-session">Session</label>
-              <select id="key-session" class="input"></select>
+              <select id="key-session" class="input" aria-describedby="key-session-help" required>
+                <option value="">Loading sessions…</option>
+              </select>
             </div>
             <div class="form-group u-mb-0">
               <label for="key-label">Label</label>
-              <input id="key-label" class="input" placeholder="app-title" autocomplete="off">
+              <input id="key-label" class="input" placeholder="app-title" autocomplete="off" required>
             </div>
-            <button class="btn btn-primary btn-sm" id="btn-create-key">Create Key</button>
+            <button type="submit" class="btn btn-primary btn-sm" id="btn-create-key" disabled>Create Key</button>
           </div>
-          <p class="text-muted text-xs u-mt-05">A Session Key is bound to one session. Sessions that already have a key are not listed here.</p>
-          ${admin ? `<button class="btn btn-outline btn-sm" id="btn-create-global-key">Create Global Send Key</button>
-          <p class="text-muted text-xs u-mt-05">Uses the label above, not the session picker. Each send must specify the session ID or its exact, unique name.</p>` : ""}
-        </div>
+          <p id="key-session-help" class="text-muted text-xs u-mt-05"></p>
+        </form>
 
         <div class="card">
           <div class="u-between-center u-mb-075">
@@ -504,8 +524,13 @@
       `,
       );
 
-      document.getElementById("btn-create-key").addEventListener("click", () => createKey());
-      document.getElementById("btn-create-global-key")?.addEventListener("click", () => createKey(true));
+      document.getElementById("create-key-form").addEventListener("submit", createKey);
+      document.getElementById("key-session").addEventListener("change", ({ target }) => {
+        if (target.value && target.value !== GLOBAL_SESSION) {
+          window.App?.setSelectedSessionId?.(target.value);
+        }
+        updateCreateForm();
+      });
       document
         .getElementById("btn-integration")
         .addEventListener("click", () => openIntegrationSnippet());
