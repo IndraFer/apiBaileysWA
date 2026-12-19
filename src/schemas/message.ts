@@ -1,7 +1,7 @@
 /**
  * Validation for the unified send endpoint.
  *
- * The API key fixes the sender. The body names the receiver and content.
+ * Session Keys fix the sender. Global Send Keys validate a selector separately.
  */
 import { z } from "zod";
 
@@ -69,14 +69,29 @@ export type UnifiedSendInput = z.infer<typeof unifiedSendSchema>;
  * Conditional requirements mirror the Zod refinements above: `type` defaults to
  * text, so an omitted type behaves like the "text" branch.
  */
+export const unifiedSendSelectorProperties = {
+  sessionId: {
+    type: "string",
+    pattern: "^[a-zA-Z0-9_-]{1,64}$",
+    description: "Stable sender ID. A Global Send Key requires exactly one of sessionId or sessionName. Session Keys ignore both fields.",
+  },
+  sessionName: {
+    type: "string",
+    minLength: 1,
+    maxLength: 100,
+    description: "Exact, case-sensitive sender name for a Global Send Key. Use sessionId if names are duplicated.",
+  },
+} as const;
+
 export const unifiedSendJsonSchema = {
   $schema: "http://json-schema.org/draft-07/schema#",
   title: "UnifiedSendRequest",
-  description: "POST /api/v1/messages — send from the WhatsApp session bound to the API key.",
+  description: "POST /api/v1/messages — use the session bound to a Session Key or supply exactly one of sessionId or sessionName with a Global Send Key.",
   type: "object",
   additionalProperties: false,
   required: ["receiver"],
   properties: {
+    ...unifiedSendSelectorProperties,
     receiver: {
       type: "string",
       description: "Phone number in international digits, a JID, or a group id ending in @g.us.",

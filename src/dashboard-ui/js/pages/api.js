@@ -5,6 +5,7 @@
     logs: [],
     sessions: [],
     timer: null,
+    creating: false,
   };
 
   const esc = (value) => window.UI.escapeHtml(value);
@@ -142,13 +143,13 @@
         (key) => `
         <tr role="row">
           ${recordCell("", `<strong>${esc(key.label)}</strong><div class="text-muted text-xs font-mono">ID: ${esc(key.id)}</div><div class="text-muted text-xs font-mono">Key prefix: ${key.tokenPrefix ? `${esc(key.tokenPrefix)}…` : "unavailable (legacy key)"}</div>`, "record-title record-wide")}
-          ${recordCell("Session", esc(scopeLabel(key.sessions)), "text-sm record-wide")}
+          ${recordCell("Scope", esc(key.scope === "global-send" ? "Global Send" : scopeLabel(key.sessions)), "text-sm record-wide")}
           ${recordCell("Created", formatTime(key.createdAt), "text-muted text-sm")}
           ${recordCell("Last Used", formatTime(key.lastUsedAt), "text-muted text-sm")}
           ${recordCell(
             "",
             `<div class="record-actions">
-            ${key.sessions?.length === 1 && key.sessions[0] !== "*" ? '<button class="btn btn-outline btn-sm btn-key-snippet">Snippet</button>' : ""}
+            ${key.scope === "global-send" || (key.sessions?.length === 1 && key.sessions[0] !== "*") ? `<button class="btn btn-outline btn-sm btn-key-snippet" data-scope="${key.scope === "global-send" ? "global-send" : "session"}">Snippet</button>` : ""}
             <button class="btn btn-danger btn-sm" data-revoke-key="${esc(key.id)}">Revoke</button>
           </div>`,
             "record-action-cell",
@@ -159,11 +160,11 @@
 
     window.UI.setHtml(
       table,
-      recordRows(["Label", "Session", "Created", "Last Used", "Actions"], rows),
+      recordRows(["Label", "Scope", "Created", "Last Used", "Actions"], rows),
     );
 
     table.querySelectorAll(".btn-key-snippet").forEach((button) => {
-      button.addEventListener("click", openIntegrationSnippet);
+      button.addEventListener("click", () => openIntegrationSnippet(button.dataset.scope === "global-send"));
     });
 
     table.querySelectorAll("[data-revoke-key]").forEach((button) => {
@@ -229,7 +230,8 @@
     );
   }
 
-  async function createKey() {
+  async function createKey(global = false) {
+    if (state.creating) return;
     const label = document.getElementById("key-label").value.trim();
     const session = document.getElementById("key-session").value;
 
@@ -237,19 +239,24 @@
       window.Toast.error("Label must be at least 2 characters");
       return;
     }
-    if (!session) {
+    if (!global && !session) {
       window.Toast.error("Select the session this key may send from");
       return;
     }
 
-    const button = document.getElementById("btn-create-key");
+    const button = document.getElementById(global ? "btn-create-global-key" : "btn-create-key");
+    const original = button.textContent;
+    state.creating = true;
     button.disabled = true;
     button.textContent = "Creating...";
-
-    const result = await window.API.post("/api-keys", { label, session });
-
-    button.disabled = false;
-    button.textContent = "Create Key";
+    let result;
+    try {
+      result = await window.API.post("/api-keys", global ? { label, scope: "global-send" } : { label, session });
+    } finally {
+      state.creating = false;
+      button.disabled = false;
+      button.textContent = original;
+    }
 
     if (!result.success) {
       window.Toast.error(result.message);
@@ -258,8 +265,9 @@
 
     const token = result.data?.token || "";
     window.Modal.show(
-      "API key created",
+      global ? "Global Send Key Created" : "API Key Created",
       `<p class="text-sm">Copy this token now. Only its hash is stored, so it cannot be shown again.</p>
+       ${global ? '<p class="text-sm">For unified send only. Include exactly one sender selector: <code>sessionId</code> or an exact, unique <code>sessionName</code>.</p>' : ""}
        <pre class="webhook-ref-code" id="new-key-token"></pre>
        <div class="u-mt-075">
          <button class="btn btn-primary btn-sm" id="btn-copy-key">Copy Token</button>
@@ -282,13 +290,15 @@
   }
 
   /** Copy-paste blocks for a third-party chatbot tool configuration. */
-  function openIntegrationSnippet() {
+  function openIntegrationSnippet(global = false) {
     const endpoint = `${window.location.origin}/api/v1/messages`;
     const schema = {
-      description:
-        "Send a WhatsApp message from the connected session linked to the API key. Use text for plain messages, image/document with media.url, and location with latitude/longitude.",
+      description: global
+        ? "Send a WhatsApp message from the connected session identified by sessionId. Requires a Global Send Key."
+        : "Send a WhatsApp message from the connected session linked to the API key. Use text for plain messages, image/document with media.url, and location with latitude/longitude.",
       type: "object",
       properties: {
+        ...(global ? { sessionId: { type: "string", description: "The sending session ID shown on the Sessions page." } } : {}),
         receiver: {
           type: "string",
           description:
@@ -329,9 +339,10 @@
           description: "Force group semantics when receiver is not an @g.us JID.",
         },
       },
-      required: ["receiver"],
+      required: global ? ["sessionId", "receiver"] : ["receiver"],
     };
     const example = {
+      ...(global ? { sessionId: "<SESSION_ID>" } : {}),
       receiver: "628123456789",
       type: "text",
       messages: "Halo, ini pesan dari bot.",
@@ -354,7 +365,7 @@
 
     window.Modal.show(
       "Integration snippet",
-      `<p class="text-sm text-muted">Copy each block into your chatbot's external tool configuration. Replace <code>&lt;API_KEY&gt;</code> with the key for the session that should send the message.</p>
+      `<p class="text-sm text-muted">Copy each block into your chatbot's external tool configuration. ${global ? "Replace <code>&lt;API_KEY&gt;</code> with a Global Send Key and <code>&lt;SESSION_ID&gt;</code> with the ID on the Sessions page." : "Replace <code>&lt;API_KEY&gt;</code> with the key for the session that should send the message."}</p>
        <h4>Method &amp; URL</h4>
        <pre class="webhook-ref-code" id="snippet-url"></pre>
        <div class="u-mb-05"><button class="btn btn-outline btn-sm" data-copy-snippet="snippet-url">Copy URL</button></div>
@@ -427,13 +438,19 @@
   window.ApiPage = {
     async render() {
       const container = document.getElementById("page-content");
+      let admin = false;
+      try {
+        admin = JSON.parse(localStorage.getItem("wa-dashboard-user") || "{}")?.role === "admin";
+      } catch {
+        // The server checks the current role independently.
+      }
       window.UI.setHtml(
         container,
         `
         <div class="page-header">
           <div>
             <h1>REST API</h1>
-            <p class="text-muted">Send WhatsApp messages from widgets, chatbots and other services. Keys are scoped per session and every call is audited.</p>
+            <p class="text-muted">Send WhatsApp messages from widgets, chatbots and other services. ${admin ? "Use a Session Key or a Global Send Key." : "Your keys are scoped per session."}</p>
           </div>
           <button class="btn btn-outline btn-sm" id="btn-integration">Integration Snippet</button>
         </div>
@@ -451,7 +468,9 @@
             </div>
             <button class="btn btn-primary btn-sm" id="btn-create-key">Create Key</button>
           </div>
-          <p class="text-muted text-xs u-mt-05">One key is bound to one session. Sessions that already have a key are not listed here.</p>
+          <p class="text-muted text-xs u-mt-05">A Session Key is bound to one session. Sessions that already have a key are not listed here.</p>
+          ${admin ? `<button class="btn btn-outline btn-sm" id="btn-create-global-key">Create Global Send Key</button>
+          <p class="text-muted text-xs u-mt-05">Uses the label above, not the session picker. Each send must specify the session ID or its exact, unique name.</p>` : ""}
         </div>
 
         <div class="card">
@@ -485,7 +504,8 @@
       `,
       );
 
-      document.getElementById("btn-create-key").addEventListener("click", createKey);
+      document.getElementById("btn-create-key").addEventListener("click", () => createKey());
+      document.getElementById("btn-create-global-key")?.addEventListener("click", () => createKey(true));
       document
         .getElementById("btn-integration")
         .addEventListener("click", () => openIntegrationSnippet());

@@ -9,18 +9,26 @@
  * - When Redis is available the same records are mirrored to a hash, so multiple
  *   instances share them. Reads merge both stores; deletes remove both.
  *
- * Records carry a label, a role, a single-session scope and usage timestamps.
+ * Records carry a label, a role, a scope and usage timestamps.
  * Legacy plaintext keys are migrated on first lookup or listing.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import config from "@/config";
 import logger from "@/lib/logger";
 import { getRedis, isRedisAvailable } from "@/lib/redis";
 
 const HASHED_STORE = "@baileys-wa-api:api-keys-v2";
 const LEGACY_PREFIX = "@baileys-wa-api:api-keys";
 const FILE_PATH = join(process.cwd(), "data", "api-keys.json");
+// Older gateways only look up bare hashes. They cannot authenticate these keys.
+const GLOBAL_SEND_HASH_PREFIX = "global-send:";
+const GLOBAL_SEND_TOKEN_PREFIX = "wa_global.";
+
+export function isGlobalSendToken(token: string): boolean {
+  return token.startsWith(GLOBAL_SEND_TOKEN_PREFIX);
+}
 
 export type ApiKeyRole = "user" | "admin";
 
@@ -29,7 +37,7 @@ export interface ApiKeyRecord {
   hash: string;
   label: string;
   role: ApiKeyRole;
-  /** Sessions this key may use; new keys always hold exactly one id. */
+  /** Sessions this key may use. Global send records use the legacy wildcard for display isolation. */
   sessions: string[];
   createdAt: string;
   lastUsedAt: string | null;
@@ -39,6 +47,7 @@ export interface ApiKeyRecord {
 
 export interface ApiKeySummary {
   id: string;
+  scope?: "global-send";
   label: string;
   role: ApiKeyRole;
   sessions: string[];
@@ -49,6 +58,7 @@ export interface ApiKeySummary {
 
 export interface ApiKeyAuth {
   id: string;
+  scope?: "global-send";
   label: string;
   role: ApiKeyRole;
   sessions: string[];
@@ -98,8 +108,14 @@ export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function isGlobalSendRecord(hash: string): boolean {
+  return hash.startsWith(GLOBAL_SEND_HASH_PREFIX);
+}
+
 function shortId(hash: string): string {
-  return hash.slice(0, 12);
+  return isGlobalSendRecord(hash)
+    ? `g_${hash.slice(GLOBAL_SEND_HASH_PREFIX.length, GLOBAL_SEND_HASH_PREFIX.length + 12)}`
+    : hash.slice(0, 12);
 }
 
 function parseRecord(hash: string, raw: string): ApiKeyRecord | null {
@@ -125,6 +141,7 @@ function parseRecord(hash: string, raw: string): ApiKeyRecord | null {
 function toSummary(record: ApiKeyRecord): ApiKeySummary {
   return {
     id: shortId(record.hash),
+    ...(isGlobalSendRecord(record.hash) ? { scope: "global-send" as const } : {}),
     label: record.label,
     role: record.role,
     sessions: record.sessions,
@@ -233,22 +250,21 @@ export async function listApiKeys(): Promise<ApiKeySummary[]> {
     .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
 }
 
-export async function createApiKey(input: {
-  label: string;
-  /** Exactly one session: a key is bound to the number it may send from. */
-  session: string;
-  /** Reserved for legacy callers; dashboard keys are always "user". */
-  role?: ApiKeyRole;
-}): Promise<{ token: string; key: ApiKeySummary }> {
+export async function createApiKey(input: { label: string } & (
+  | { session: string; role?: ApiKeyRole; scope?: never }
+  | { scope: "global-send"; session?: never; role?: never }
+)): Promise<{ token: string; key: ApiKeySummary }> {
   await migrateLegacyKeys();
 
+  const global = input.scope === "global-send";
   // 32 random bytes as base64url: no padding, URL-safe, 256 bits of entropy.
-  const token = `wa_${randomBytes(32).toString("base64url")}`;
+  const token = `${global ? GLOBAL_SEND_TOKEN_PREFIX : "wa_"}${randomBytes(32).toString("base64url")}`;
+  const hash = hashToken(token);
   const record: ApiKeyRecord = {
-    hash: hashToken(token),
+    hash: global ? `${GLOBAL_SEND_HASH_PREFIX}${hash}` : hash,
     label: input.label.trim() || "unnamed",
     role: input.role === "admin" ? "admin" : "user",
-    sessions: [input.session.trim()],
+    sessions: global ? ["*"] : [input.session.trim()],
     createdAt: new Date().toISOString(),
     lastUsedAt: null,
     tokenPrefix: token.slice(0, 8),
@@ -264,7 +280,22 @@ export async function revokeApiKey(idPrefix: string): Promise<boolean> {
     (entry) => shortId(entry.hash) === idPrefix || entry.hash === idPrefix,
   );
   if (!record) return false;
-  await deleteRecord(record.hash);
+  if (isGlobalSendRecord(record.hash)) {
+    // Do not claim revocation while a configured Redis mirror may still accept the key.
+    const redis = getRedis();
+    if (config.redis.enabled && !redis?.isReady) {
+      throw new Error("Redis is unavailable; revocation was not confirmed");
+    }
+    if (redis?.isReady) await redis.hDel(HASHED_STORE, record.hash);
+    const store = readFileStore();
+    if (store.keys[record.hash]) {
+      const keys = { ...store.keys };
+      delete keys[record.hash];
+      writeFileStore({ ...store, keys });
+    }
+  } else {
+    await deleteRecord(record.hash);
+  }
   return true;
 }
 
@@ -287,7 +318,9 @@ export async function revokeApiKeysForSession(sessionId: string): Promise<number
  * every record on each authenticated request.
  */
 export async function findApiKeyByToken(token: string): Promise<ApiKeyAuth | null> {
-  const hash = hashToken(token);
+  const global = isGlobalSendToken(token);
+  const digest = hashToken(token);
+  const hash = global ? `${GLOBAL_SEND_HASH_PREFIX}${digest}` : digest;
   let record: ApiKeyRecord | null = null;
 
   if (isRedisAvailable()) {
@@ -300,7 +333,7 @@ export async function findApiKeyByToken(token: string): Promise<ApiKeyAuth | nul
 
   if (!record) record = readFileStore().keys[hash] ?? null;
 
-  if (!record && isRedisAvailable()) {
+  if (!record && !global && isRedisAvailable()) {
     const redis = getRedis();
     if (redis) {
       const legacy = await redis.get(`${LEGACY_PREFIX}:${token}`).catch(() => null);
@@ -325,6 +358,10 @@ export async function findApiKeyByToken(token: string): Promise<ApiKeyAuth | nul
   }
 
   if (!record) return null;
+  // Authentication must not rewrite a global key and race with its revocation.
+  if (global) return {
+    id: shortId(hash), scope: "global-send", label: record.label, role: "user", sessions: ["*"],
+  };
   return touch(record);
 }
 

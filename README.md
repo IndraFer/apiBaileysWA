@@ -1264,33 +1264,33 @@ curl -H "x-api-key: <your-api-key>" http://localhost:3000/sessions
 
 ## 🔑 Managed API keys & audit log
 
-Open **Dashboard → REST API** (admin only) to create and revoke keys without the
-CLI. Each key stores:
+In **Dashboard → REST API**, Admins can create and revoke keys. Managers can
+manage Session Keys only for assigned or owned sessions, or for all sessions if
+an Admin granted **All Sessions**. There is no API role selector.
 
-| Field | Meaning |
-|---|---|
-| Label | Human name (`chatbot-widget`) |
-| Session | The single session this key may send from |
-| Last used | Updated on every authenticated call |
+- **Session Key:** bound to one session. Create a separate key for each sender
+  you expose. Prefer this type unless the integration needs multiple senders.
+- **Global Send Key:** only Admins can create, list, and revoke it. It works only
+  with unified send, where each request must name one sender. It does not grant
+  Admin privileges or access to any other REST operation. It is distinct from
+  `AUTH_GLOBAL_TOKEN` and legacy wildcard keys. Neither legacy credential is
+  accepted by unified send.
 
-There is no role selector: REST keys are send-only (`user`). Admin-only
-operations stay behind the dashboard session. **One key belongs to one
-session**, so create a separate key per number you expose; the page only appears
-while at least one session is connected.
+Copy the token when it is shown **once**. The registry stores a SHA-256 hash,
+not the full token, in `data/api-keys.json` and mirrors records to Redis when
+available. Session Key usage timestamps update at most once per minute. Global
+Send Key authentication does not rewrite key records; see Request Log for usage.
+If Redis is configured but unreachable, restore it before revoking a Global
+Send Key so neither copy can continue authenticating requests.
 
-The token is shown **once** at creation and stored only as a SHA-256 hash. A
-leaked dump does not expose usable keys. Storage is flexible: every record is
-written to `data/api-keys.json`, and mirrored into Redis when it is available
-(reads merge both, deletes remove both) — Redis is not required. Legacy
-plaintext keys are migrated automatically on first use. `/api/v1/messages`
-requires a key bound to exactly one session and sends only from that session.
-Global credentials cannot send through this endpoint.
-
-Every call is written to the audit log (Dashboard → REST API → Request log):
-time, key id/label, session, masked receiver, type, status, latency and IP. The
-message body is **not** stored unless `AUDIT_LOG_BODY=true`, and tokens never
-appear in the log. Entries also append to `logs/api-audit-YYYY-MM-DD.jsonl` and
-are pruned after `AUDIT_LOG_RETENTION_DAYS`.
+The Request Log records time, session, masked receiver, type, status, and latency.
+Admins can also see the real key label, short ID, and caller IP. Managers see
+Global Send Key activity only for sessions they can access. Its label is
+**Global API**, with no key ID, IP, request ID, or raw body. If no sender could
+be resolved, only Admins can see the entry. The request body is not stored unless
+`AUDIT_LOG_BODY=true`; authorization headers are not recorded. Local audit files
+are kept under `logs/api-audit-YYYY-MM-DD.jsonl` and pruned after
+`AUDIT_LOG_RETENTION_DAYS`.
 
 ```bash
 # Create a key bound to one session (admin session cookie required)
@@ -1341,9 +1341,15 @@ Base URL depends on where the API runs:
 
 So the canonical endpoint is `<BASE_URL>/api/v1/messages`; the older
 `<BASE_URL>/messages` stays available as an alias. One endpoint for widgets,
-chatbots and LLM tools. Authenticate with the key for the sending session
-(`Authorization: Bearer <API_KEY>` or `x-api-key`). Do not send `from`: the
-server ignores it and uses the connected session bound to the key.
+chatbots and LLM tools. Authenticate with `Authorization: Bearer <API_KEY>` or
+`x-api-key`. The `from` field is ignored.
+
+- **Session Key:** sender selectors are optional and ignored. The gateway always
+  uses the session bound to the key.
+- **Global Send Key:** supply exactly one of `sessionId` or `sessionName` in the
+  JSON body. Copy the stable `sessionId` from the label under **Session Name** on
+  the Sessions page. `sessionName` must match exactly, including case and spaces.
+  Duplicate names are rejected even if only one of the sessions is online.
 
 ```bash
 POST https://your-domain.com/api/v1/messages
@@ -1353,6 +1359,16 @@ Authorization: Bearer <API_KEY>
 {
   "receiver": "628123456789",
   "type": "text",
+  "messages": "Halo, ini pesan dari bot."
+}
+```
+
+For a Global Send Key, the same example with an explicit sender is:
+
+```json
+{
+  "sessionId": "s_1234567890abcdef",
+  "receiver": "628123456789",
   "messages": "Halo, ini pesan dari bot."
 }
 ```
@@ -1525,7 +1541,11 @@ returns a bare status code:
 | 400 | `INVALID_REQUEST` | Body failed validation | Read `field` and `details.issues` (all issues, not just the first) |
 | 400 | `RECEIVER_NOT_ON_WHATSAPP` | Number not registered on WhatsApp | Use international digits (`628123456789`) and confirm WhatsApp exists |
 | 401 | `UNAUTHORIZED` | Missing or revoked API key | Send `Authorization: Bearer <API_KEY>`; create a key in Dashboard → REST API |
-| 403 | `SESSION_KEY_REQUIRED` | Credential does not identify exactly one session | Use a key created for the sending session in Dashboard → REST API |
+| 400 | `INVALID_SESSION_SELECTOR` | A Global Send Key is missing a valid selector, or both fields were sent | Supply exactly one of `sessionId` or `sessionName` |
+| 403 | `SESSION_KEY_REQUIRED` | Credential is not a Session Key or Global Send Key | Create a supported key in Dashboard → REST API |
+| 404 | `SESSION_NOT_FOUND` | The Global Send Key's selector matches no session | Check the exact name or copy the stable ID from Sessions |
+| 409 | `AMBIGUOUS_SESSION_NAME` | More than one session has the supplied name | Use `sessionId` |
+| 503 | `SESSION_CATALOG_UNAVAILABLE` | The session catalog could not be read; no message was sent | Retry after restoring the session store |
 | 403 | `GROUP_DISABLED` | Group sending is off | Send 1:1, or enable `ALLOW_GROUP_SEND` |
 | 403 | `GROUP_NOT_ALLOWED` | Group not in the allowlist | Add the JID to `ALLOWED_GROUP_JIDS` |
 | 409 | `SESSION_NOT_CONNECTED` | Session exists but is offline | Reconnect via Dashboard → Sessions, then retry |

@@ -286,6 +286,13 @@ class ConnectionManager {
   /**
    * List all active sessions.
    */
+  listSessionIdentities(): Array<{ sessionId: string; sessionName?: string }> {
+    return [...this.connections].map(([sessionId, connection]) => ({
+      sessionId,
+      sessionName: connection.getOptions().sessionName,
+    }));
+  }
+
   listSessions(): Array<{
     sessionId: string;
     sessionName?: string;

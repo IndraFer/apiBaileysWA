@@ -120,7 +120,7 @@
           .map(
             (s) => `
           <tr role="row" data-session-label="${escapeHtml(UI.sessionLabel(s, sessions))}">
-            <td role="cell" class="record-title"><strong>${escapeHtml(UI.sessionLabel(s, sessions))}</strong></td>
+            <td role="cell" class="record-title"><strong>${escapeHtml(UI.sessionLabel(s, sessions))}</strong><div class="text-muted text-xs font-mono">ID: ${escapeHtml(s.sessionId)}</div></td>
             <td role="cell" class="record-status">${
               s.connected
                 ? '<span class="badge badge-success"><span class="badge-dot pulse"></span>CONNECTED</span>'

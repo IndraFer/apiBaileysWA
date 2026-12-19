@@ -444,7 +444,13 @@ dashboardApi.get("/overview", async (c) => {
     };
   }
 
-  const daily = readDailyHistory(days, sessionId);
+  const history = readDailyHistory(days, sessionId);
+  // REST totals are system-wide, not scoped to a manager's visible sessions.
+  const daily = role === "admin" ? history : history
+    .map(({ apiRequests: _requests, apiSuccess: _success, apiServerErrors: _errors, ...routing }) => routing)
+    .filter(({ ai, static: replies, skipped, failed, tokensIn, tokensOut }) =>
+      ai || replies || skipped || failed || tokensIn || tokensOut,
+    );
 
   // Operational diagnostics: admin only, because it exposes infrastructure.
   let serverHealth = null;
@@ -2988,7 +2994,7 @@ dashboardApi.get("/api-keys", async (c) => {
     // all-session key must never be visible outside admin.
     const visible = keys.filter(
       (key) =>
-        key.sessions.length > 0 &&
+        key.scope !== "global-send" && key.sessions.length > 0 &&
         key.sessions.every((session) => session !== "*" && hasSessionAccess(c, session)),
     );
     return c.json({ success: true, data: visible });
@@ -3010,6 +3016,18 @@ dashboardApi.post("/api-keys", async (c) => {
   if (label.length < 2 || label.length > 64) {
     return c.json({ success: false, message: "label must be 2-64 characters" }, 400);
   }
+
+  if (body.scope === "global-send") {
+    if (!isAdminUser(c)) return error(c, "Only admins can create a Global Send Key", 403);
+    if (Object.hasOwn(body, "session")) return error(c, "A Global Send Key is not bound to a session", 400);
+    try {
+      const created = await createApiKey({ label, scope: "global-send" });
+      return c.json({ success: true, data: created, message: "Global Send Key created. Copy it now: it is not shown again." }, 201);
+    } catch (err) {
+      return error(c, (err as Error).message, 500);
+    }
+  }
+  if (body.scope !== undefined) return error(c, "Unknown API key scope", 400);
 
   const session = String(body.session ?? "").trim();
   if (!session) {
@@ -3067,10 +3085,14 @@ dashboardApi.delete("/api-keys/:id", async (c) => {
   try {
     const keys = await listApiKeys();
     const key = keys.find((entry) => entry.id === id);
-    if (!key) return c.json({ success: false, message: "API key not found" }, 404);
+    const admin = isAdminUser(c);
+    if (!key || (!admin && key.scope === "global-send")) {
+      return c.json({ success: false, message: "API key not found" }, 404);
+    }
     if (
-      getDashboardRole(c) !== "admin" &&
-      (key.sessions.includes("*") || !key.sessions.every((session) => hasSessionAccess(c, session)))
+      !admin &&
+      (key.sessions.length === 0 || key.sessions.includes("*") ||
+        !key.sessions.every((session) => hasSessionAccess(c, session)))
     ) {
       return c.json(
         { success: false, message: "Forbidden: key is not scoped to your sessions" },
@@ -3096,15 +3118,27 @@ dashboardApi.get("/api-logs", (c) => {
   const limit = Number(c.req.query("limit") ?? 100);
   const statusRaw = c.req.query("status");
   const status = statusRaw ? Number(statusRaw) : undefined;
+  const admin = isAdminUser(c);
+  const keyId = c.req.query("keyId") || undefined;
   const calls = listApiCalls({
     limit: Number.isFinite(limit) ? limit : 100,
     session: c.req.query("session") || undefined,
-    keyId: c.req.query("keyId") || undefined,
+    keyId,
     status: Number.isFinite(status) ? status : undefined,
+    canRead: admin ? undefined : (entry) =>
+      Boolean(entry.session && hasSessionAccess(c, entry.session)) &&
+      !(keyId && entry.keyScope === "global-send"),
   });
-  if (getDashboardRole(c) === "admin") return c.json({ success: true, data: calls });
-  const visible = calls.filter((entry) => hasSessionAccess(c, String(entry.session || "")));
-  return c.json({ success: true, data: visible });
+  if (admin) return c.json({ success: true, data: calls });
+  return c.json({ success: true, data: calls.map((entry) => entry.keyScope === "global-send" ? {
+    timestamp: entry.timestamp,
+    keyLabel: "Global API",
+    session: entry.session,
+    receiver: entry.receiver,
+    type: entry.type,
+    status: entry.status,
+    latencyMs: entry.latencyMs,
+  } : entry) });
 });
 
 export default dashboardApi;

@@ -11,10 +11,12 @@
  */
 import { createHash } from "node:crypto";
 import { type Context, Hono } from "hono";
+import { listKnownSessions } from "@/baileys/authState";
+import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import { success } from "@/lib/response";
 import { isValidSessionId } from "@/lib/sessionId";
-import { type AuthData, enforcedAuthMiddleware } from "@/middleware/auth";
+import { type AuthData, unifiedSendAuthMiddleware } from "@/middleware/auth";
 import { apiKeyRateLimit, getClientIp, sendRateLimit } from "@/middleware/rateLimit";
 import { unifiedSendJsonSchema, unifiedSendSchema } from "@/schemas/message";
 import { maskReceiver, recordApiCall } from "@/services/apiAuditLog";
@@ -59,7 +61,42 @@ function failure(c: Context, extra: FailureExtra) {
   );
 }
 
-messageRoutes.use("*", enforcedAuthMiddleware);
+messageRoutes.use("*", unifiedSendAuthMiddleware);
+
+type Selection = { session: string } | { error: Omit<FailureExtra, "requestId"> };
+
+async function selectGlobalSession({ sessionId, sessionName }: Record<string, unknown>): Promise<Selection> {
+  const valid = sessionId !== undefined
+    ? isValidSessionId(sessionId) && sessionName === undefined
+    : typeof sessionName === "string" && !!sessionName.trim() && sessionName.length <= 100;
+  if (!valid) return { error: {
+    status: 400, code: "INVALID_SESSION_SELECTOR", field: sessionId !== undefined ? "sessionId" : "sessionName",
+    message: "Provide exactly one valid sessionId or sessionName for a Global Send Key",
+  } };
+
+  if (typeof sessionId === "string" && connectionManager.hasSession(sessionId)) return { session: sessionId };
+  let sessions: Map<string, string | undefined>;
+  try {
+    const known = await listKnownSessions<{ sessionName?: string }>({ requireAvailable: true });
+    sessions = new Map(known.map(({ id, metadata }) => [id, metadata?.sessionName]));
+  } catch {
+    return { error: { status: 503, code: "SESSION_CATALOG_UNAVAILABLE", message: "The session catalog is unavailable", retryable: true } };
+  }
+  for (const live of connectionManager.listSessionIdentities()) {
+    sessions.set(live.sessionId, live.sessionName);
+  }
+  const matches = typeof sessionId === "string"
+    ? (sessions.has(sessionId) ? [sessionId] : [])
+    : [...sessions].filter(([id, name]) => isValidSessionId(id) && name === sessionName).map(([id]) => id);
+  if (matches.length > 1) return { error: {
+    status: 409, code: "AMBIGUOUS_SESSION_NAME", field: "sessionName",
+    message: "Multiple sessions have this name. Use sessionId instead.", retryable: false,
+  } };
+  return matches.length === 1 ? { session: matches[0] } : { error: {
+    status: 404, code: "SESSION_NOT_FOUND", field: sessionId !== undefined ? "sessionId" : "sessionName",
+    message: "No session matches the supplied selector",
+  } };
+}
 
 const inFlight = new Map<string, number>();
 const IDEMPOTENCY_TTL_MS = 15 * 60_000;
@@ -109,6 +146,7 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
       requestId,
       keyId: auth?.keyId ?? null,
       keyLabel: auth?.label ?? null,
+      keyScope: auth?.scope,
       session: info.session ?? null,
       receiver: info.receiver ? maskReceiver(String(info.receiver)) : null,
       type: info.type,
@@ -140,14 +178,24 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
   }
 
   const input = parsed.data;
-  const session = auth?.sessions?.length === 1 ? auth.sessions[0] : undefined;
-  if (!session || !isValidSessionId(session)) {
+  const isGlobal = auth?.scope === "global-send";
+  let session = auth?.sessions?.length === 1 ? auth.sessions[0] : undefined;
+  if (isGlobal) {
+    // The base schema validates the object but strips fields not used by Session Keys.
+    const selection = await selectGlobalSession(body as Record<string, unknown>);
+    if ("error" in selection) {
+      audit(selection.error.status, { receiver: input.receiver, type: input.type });
+      return failure(c, { ...selection.error, requestId });
+    }
+    session = selection.session;
+  }
+  if (!isValidSessionId(session)) {
     audit(403, { receiver: input.receiver, type: input.type });
     return failure(c, {
       status: 403,
       code: "SESSION_KEY_REQUIRED",
-      message: "This endpoint requires an API key scoped to one session",
-      hint: "Create a key for the sending session in Dashboard → REST API.",
+      message: "Use a Session Key or a Global Send Key for this endpoint",
+      hint: "Create a key in Dashboard → REST API. Legacy global credentials are not accepted.",
       requestId,
     });
   }
@@ -166,9 +214,11 @@ messageRoutes.post("/", apiKeyRateLimit, sendRateLimit, async (c) => {
         "Idempotency-Key must contain 1–128 letters, digits, dots, underscores, tildes, or hyphens.",
     });
   }
-  const recordKey =
-    key === undefined ? undefined : JSON.stringify([session, auth?.keyId ?? null, key]);
-  const digest = recordKey ? createHash("sha256").update(rawBody).digest("hex") : "";
+  const recordKey = key === undefined
+    ? undefined
+    : JSON.stringify([isGlobal ? null : session, auth?.keyId ?? null, key]);
+  // Reusing a name after it moves to another session must not submit a second send.
+  const digest = recordKey ? createHash("sha256").update(isGlobal ? `${session}\n${rawBody}` : rawBody).digest("hex") : "";
   if (recordKey) {
     const now = Date.now();
     const previous = sends.get(recordKey);

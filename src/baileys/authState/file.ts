@@ -77,7 +77,7 @@ export function getFileSavedSessionIds(): string[] {
  * but never scanned has metadata and no credentials; the regular listing skips it,
  * which used to make a manager's new session disappear on restart.
  */
-export function listFileSessionsWithMetadata<T>(): Array<{
+export function listFileSessionsWithMetadata<T>(options?: { requireAvailable?: boolean }): Array<{
   id: string;
   metadata: T | null;
   paired: boolean;
@@ -86,7 +86,8 @@ export function listFileSessionsWithMetadata<T>(): Array<{
   let names: string[] = [];
   try {
     names = readdirSync(SESSIONS_DIR).filter((name) => name.startsWith("md_"));
-  } catch {
+  } catch (err) {
+    if (options?.requireAvailable) throw err;
     return [];
   }
 
@@ -95,12 +96,10 @@ export function listFileSessionsWithMetadata<T>(): Array<{
     const dir = join(SESSIONS_DIR, name);
     const metadataFile = join(dir, "metadata.json");
     let metadata: T | null = null;
-    if (existsSync(metadataFile)) {
-      try {
-        metadata = decodeMetadataSecrets(JSON.parse(readFileSync(metadataFile, "utf-8")) as T) as T;
-      } catch {
-        metadata = null;
-      }
+    try {
+      metadata = decodeMetadataSecrets(JSON.parse(readFileSync(metadataFile, "utf-8")) as T) as T;
+    } catch (err) {
+      if (options?.requireAvailable && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     return { id, metadata, paired: hasCredentials(dir) };
   });

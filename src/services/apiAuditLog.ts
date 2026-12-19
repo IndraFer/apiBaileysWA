@@ -21,6 +21,7 @@ export interface ApiAuditEntry {
   requestId: string;
   keyId: string | null;
   keyLabel: string | null;
+  keyScope?: "global-send";
   session: string | null;
   receiver: string | null;
   type: string;
@@ -35,6 +36,7 @@ export interface ApiAuditFilter {
   session?: string;
   status?: number;
   keyId?: string;
+  canRead?: (entry: ApiAuditEntry) => boolean;
 }
 
 const LOG_DIR = join(process.cwd(), "logs");
@@ -105,6 +107,7 @@ export function listApiCalls(filter: ApiAuditFilter = {}): ApiAuditEntry[] {
   const limit = Math.min(Math.max(filter.limit ?? 100, 1), 1000);
   return ring
     .filter((entry) => {
+      if (filter.canRead && !filter.canRead(entry)) return false;
       if (filter.session && entry.session !== filter.session) return false;
       if (typeof filter.status === "number" && entry.status !== filter.status) return false;
       if (filter.keyId && entry.keyId !== filter.keyId) return false;

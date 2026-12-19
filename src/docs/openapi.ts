@@ -1,3 +1,5 @@
+import { unifiedSendSelectorProperties } from "@/schemas/message";
+
 /** Metadata values come from package.json, so they arrive as unknown. */
 function metaText(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim().length > 0 ? value : fallback;
@@ -288,7 +290,7 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
           tags: ["Messages"],
           summary: "Send text, image, document or location (unified)",
           description:
-            "Canonical path. /messages remains as an alias. Requires an API key scoped to exactly one session. The sender always comes from the key; any from field is ignored. Group targets require ALLOW_GROUP_SEND=true (and ALLOWED_GROUP_JIDS when set). A public JSON Schema is available at /api/v1/messages/schema.",
+            "Canonical path; /messages is an alias. A Session Key uses its bound session and ignores sender selectors. A Global Send Key requires exactly one of sessionId or sessionName. Names must match exactly, including case, and be unique even among offline sessions. Legacy global credentials and the from field cannot select the sender. Group targets require ALLOW_GROUP_SEND=true (and ALLOWED_GROUP_JIDS when set). A public JSON Schema is available at /api/v1/messages/schema.",
           security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
           parameters: [{
             in: "header",
@@ -305,6 +307,7 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
                   type: "object",
                   required: ["receiver"],
                   properties: {
+                    ...unifiedSendSelectorProperties,
                     receiver: {
                       type: "string",
                       description:
@@ -365,7 +368,7 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
               },
             },
             400: {
-              description: "INVALID_REQUEST, INVALID_IDEMPOTENCY_KEY or RECEIVER_NOT_ON_WHATSAPP",
+              description: "INVALID_REQUEST, INVALID_SESSION_SELECTOR, INVALID_IDEMPOTENCY_KEY or RECEIVER_NOT_ON_WHATSAPP",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },
@@ -382,8 +385,14 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },
             },
+            404: {
+              description: "SESSION_NOT_FOUND for a Global Send Key",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
+              },
+            },
             409: {
-              description: "SESSION_NOT_CONNECTED, SEND_PENDING or IDEMPOTENCY_CONFLICT",
+              description: "AMBIGUOUS_SESSION_NAME, SESSION_NOT_CONNECTED, SEND_PENDING or IDEMPOTENCY_CONFLICT",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },
@@ -391,6 +400,12 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
             429: { description: "Rate limit, SESSION_BUSY or IDEMPOTENCY_CAPACITY" },
             500: {
               description: "SEND_FAILED; delivery may be unknown. Do not retry blindly.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
+              },
+            },
+            503: {
+              description: "SESSION_CATALOG_UNAVAILABLE; no send was started.",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ApiError" } },
               },

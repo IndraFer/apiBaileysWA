@@ -99,18 +99,22 @@ export async function useRedisAuthState(
 /**
  * Get all saved session IDs from Redis with their metadata.
  */
-export async function getRedisSavedSessionIds<T>(): Promise<Array<{ id: string; metadata: T }>> {
+export async function getRedisSavedSessionIds<T>(options?: { requireAvailable?: boolean }): Promise<Array<{ id: string; metadata: T }>> {
   const redis = getRedis();
+  if (options?.requireAvailable && !redis?.isReady) throw new Error("Session catalog is unavailable");
   if (!redis) return [];
 
-  const keys: string[] = [];
-  for await (const key of redis.scanIterator({
+  const idsFound = new Set<string>();
+  for await (const keys of redis.scanIterator({
     MATCH: `${REDIS_KEY_PREFIX}:*:authState`,
     COUNT: 100,
   })) {
-    keys.push(String(key));
+    for (const key of keys) {
+      const id = key.split(":").at(-2);
+      if (id) idsFound.add(id);
+    }
   }
-  const ids = keys.map((key) => key.split(":").at(-2) ?? "").filter(Boolean);
+  const ids = [...idsFound];
 
   if (ids.length === 0) return [];
 
@@ -126,7 +130,8 @@ export async function getRedisSavedSessionIds<T>(): Promise<Array<{ id: string; 
 
     try {
       return { id, metadata: decodeMetadataSecrets(JSON.parse(raw) as T) };
-    } catch {
+    } catch (err) {
+      if (options?.requireAvailable) throw err;
       return { id, metadata: null as T };
     }
   });

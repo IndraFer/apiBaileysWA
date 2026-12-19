@@ -225,14 +225,14 @@ export async function getSavedSessionIds(): Promise<string[]> {
  * the Redis backend can only see keys it stores, so it falls back to the paired
  * listing there.
  */
-export async function listKnownSessions<T>(): Promise<
+export async function listKnownSessions<T>(options?: { requireAvailable?: boolean }): Promise<
   Array<{ id: string; metadata: T | null; paired: boolean }>
 > {
   if ((await resolveBackend()) === "redis") {
-    const saved = await getRedisSavedSessionIds<T>();
+    const saved = await getRedisSavedSessionIds<T>(options);
     return saved.map((entry) => ({ id: entry.id, metadata: entry.metadata, paired: true }));
   }
-  return listFileSessionsWithMetadata<T>();
+  return listFileSessionsWithMetadata<T>(options);
 }
 
 export async function getSavedSessionsWithMetadata<T>(): Promise<

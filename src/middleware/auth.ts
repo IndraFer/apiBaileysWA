@@ -4,12 +4,11 @@ import config from "@/config";
 import logger from "@/lib/logger";
 import { getRedis, isRedisAvailable } from "@/lib/redis";
 import { error } from "@/lib/response";
-import { findApiKeyByToken, keyAllowsSession } from "@/services/apiKeys";
-
-const REDIS_API_KEY_PREFIX = "@baileys-wa-api:api-keys";
+import { findApiKeyByToken, isGlobalSendToken, keyAllowsSession } from "@/services/apiKeys";
 
 export interface AuthData {
   role: "user" | "admin";
+  scope?: "global-send";
   /** Short id of the API key that authenticated the request. */
   keyId?: string;
   label?: string;
@@ -59,18 +58,27 @@ function safeCompare(a: string, b: string): boolean {
  * - Redis mode: checks the same header candidates against Redis-stored API keys
  */
 export async function authMiddleware(c: Context, next: Next) {
-  if (config.env === "development") return next();
+  if (config.env === "development" && !collectAuthCandidates(c).some(isGlobalSendToken)) return next();
   return enforcedAuthMiddleware(c, next);
 }
 
 /** Authenticate even in development when the route needs the key's identity. */
-export async function enforcedAuthMiddleware(c: Context, next: Next) {
+export function enforcedAuthMiddleware(c: Context, next: Next) {
+  return authenticate(c, next, false);
+}
+
+/** Only the unified send endpoint accepts the send-only global credential. */
+export function unifiedSendAuthMiddleware(c: Context, next: Next) {
+  return authenticate(c, next, true);
+}
+
+async function authenticate(c: Context, next: Next, allowGlobalSend: boolean) {
   const authCandidates = collectAuthCandidates(c);
 
   // Try simple token auth first (timing-safe comparison)
   if (config.auth.globalToken) {
     for (const token of authCandidates) {
-      if (safeCompare(token, config.auth.globalToken)) {
+      if (!isGlobalSendToken(token) && safeCompare(token, config.auth.globalToken)) {
         return next();
       }
     }
@@ -82,8 +90,12 @@ export async function enforcedAuthMiddleware(c: Context, next: Next) {
     try {
       const record = await findApiKeyByToken(apiKey);
       if (record) {
+        if (record.scope === "global-send" && !allowGlobalSend) {
+          return error(c, "Global Send Keys are only accepted by the unified send endpoint", 403);
+        }
         const auth: AuthData = {
           role: record.role,
+          scope: record.scope,
           keyId: record.id,
           label: record.label,
           sessions: record.sessions,
