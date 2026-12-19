@@ -35,7 +35,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       expect(html).toContain(`property="og:image:secure_url" content="${art}"`);
       expect(html).toContain(`name="twitter:image" content="${art}"`);
       expect(html).toContain(
-        'rel="apple-touch-icon" sizes="180x180" href="/dashboard/apple-touch-icon.png?v=2"',
+        'rel="apple-touch-icon" sizes="180x180" href="/dashboard/apple-touch-icon.png?v=3"',
       );
       expect(html).not.toContain("untrusted-host.invalid");
       expect(html).not.toContain("untrusted-proxy.invalid");
@@ -43,7 +43,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
     }
     for (const [asset, width, height] of [
       ["open-graph.png?v=2", 1200, 630],
-      ["apple-touch-icon.png?v=2", 180, 180],
+      ["apple-touch-icon.png?v=3", 180, 180],
       ["favicon.png", 512, 512],
     ] as const) {
       const response = await app.request(`/dashboard/${asset}`);

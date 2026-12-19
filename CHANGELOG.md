@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Update the dashboard favicon and serve it as `favicon.png`.
+- Update the dashboard favicon, serve it as `favicon.png`, and use matching artwork for the Apple Touch Icon.
 
 ### Fixed
 
