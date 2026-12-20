@@ -1186,6 +1186,10 @@ logs out WhatsApp sessions or revokes REST keys.
   sender and preview before queuing. The first comma separates the number from
   the message; later commas stay in the message. Repeated numbers are shown in
   the review and send once per row. The same broadcast limits and delays apply.
+  **Broadcast Progress** shows processed and failed counts for the most recent
+  job started in that browser tab. Processed counts reflect gateway attempts,
+  not WhatsApp delivery receipts. Gateway restarts or job cleanup can remove
+  progress; this panel is not a broadcast history.
 - **Webhooks**: Configure webhook URLs, rotate secrets, and watch the delivery
   log and dead-letter queue per session.
 - **AI & Routing**: Per-number auto-response — static auto-reply policy

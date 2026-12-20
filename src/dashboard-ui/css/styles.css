@@ -1804,6 +1804,39 @@ details[open] > summary::before {
   white-space: pre-wrap;
 }
 
+.messaging-broadcast {
+  display: grid;
+  gap: 0.25rem;
+  margin-block-start: 1rem;
+  padding-block-start: 0.85rem;
+  border-block-start: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.messaging-broadcast h3 {
+  font-size: 0.95rem;
+}
+
+.messaging-broadcast-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  margin-block-start: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.messaging-broadcast-summary .badge {
+  text-transform: none;
+}
+
+.messaging-broadcast progress {
+  inline-size: 100%;
+  block-size: 0.625rem;
+  margin-block-start: 0.35rem;
+  accent-color: var(--accent);
+}
+
 @media (max-width: 520px) {
   .messaging-review-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));

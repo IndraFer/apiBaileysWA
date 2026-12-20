@@ -14,6 +14,12 @@ afterEach(identity.stop);
 const draft = { messages: [{ receiver: "628111222333", message: { text: "Hello, fixture" } }] };
 const testSession = () => `bulk_${randomUUID()}`;
 
+function readProgress(sessionId: string, jobId: string, token?: string) {
+  return app.request(`/dashboard/api/sessions/${sessionId}/broadcast/${jobId}`, {
+    headers: token ? { Cookie: `wa_dashboard_session=${token}` } : {},
+  });
+}
+
 function submit(sessionId: string, token: string, raw: string, ip: string, origin?: string) {
   return app.request(`/dashboard/api/sessions/${sessionId}/send-bulk`, {
     method: "POST",
@@ -111,6 +117,61 @@ test("dashboard bulk uses the broadcast rate limit and does not queue a sixth jo
     expect(helper.queue).toHaveBeenCalledTimes(5);
   } finally {
     helper.restore();
+  }
+});
+
+test("dashboard broadcast progress is count-only and requires the current bulk role and matching session", async () => {
+  const session = testSession();
+  const otherSession = testSession();
+  const jobId = "bc_progress_fixture";
+  const job: NonNullable<ReturnType<typeof broadcastQueue.getBroadcastJob>> = {
+    id: jobId,
+    sessionId: session,
+    status: "running",
+    progress: 2,
+    total: 3,
+    createdAt: Date.now(),
+    messages: draft.messages,
+    errors: [{ index: 0, receiver: draft.messages[0].receiver, error: "Private error detail" }],
+  };
+  const getJob = spyOn(broadcastQueue, "getBroadcastJob").mockImplementation((id) => id === jobId ? job : undefined);
+  try {
+    const [admin, manager, assistant] = await Promise.all([
+      identity.sign("progress-admin", "admin", "admin"),
+      identity.sign("progress-manager", "manager", "manager"),
+      identity.sign("progress-assistant", "assistant", "assistant"),
+    ]);
+    setSessionAssignees(session, ["progress-manager", "progress-assistant"]);
+    setSessionAssignees(otherSession, ["progress-manager"]);
+    expect((await readProgress(session, jobId)).status).toBe(401);
+    expect((await readProgress(session, jobId, assistant)).status).toBe(403);
+    expect((await readProgress(testSession(), jobId, manager)).status).toBe(403);
+    expect(getJob).not.toHaveBeenCalled();
+
+    const missing = await readProgress(session, "bc_missing", manager);
+    const wrongSession = await readProgress(otherSession, jobId, manager);
+    expect(missing.status).toBe(404);
+    expect(wrongSession.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ success: false, code: "BROADCAST_JOB_NOT_FOUND" });
+    expect(await wrongSession.json()).toMatchObject({ success: false, code: "BROADCAST_JOB_NOT_FOUND" });
+
+    // No live sender is needed to read aggregate progress.
+    const running = await readProgress(session, jobId, manager);
+    expect(running.status).toBe(200);
+    expect(running.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await running.json()).toEqual({ success: true, data: { status: "running", processed: 2, total: 3, failed: 1 } });
+
+    job.progress = 3;
+    job.status = "completed";
+    const complete = await readProgress(session, jobId, admin);
+    expect(await complete.json()).toEqual({ success: true, data: { status: "completed", processed: 3, total: 3, failed: 1 } });
+
+    setSessionAssignees(session, ["progress-assistant"]);
+    const revoked = await readProgress(session, jobId, manager);
+    expect(revoked.status).toBe(403);
+    expect(await revoked.json()).toMatchObject({ success: false, code: "FORBIDDEN" });
+  } finally {
+    getJob.mockRestore();
   }
 });
 

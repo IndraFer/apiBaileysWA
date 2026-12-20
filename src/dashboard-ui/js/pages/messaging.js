@@ -3,18 +3,28 @@
   const MAX_BULK_ROWS = 1000;
   const MAX_BULK_TEXT = 2000;
   const PREVIEW_LIMIT = 8;
+  const BULK_POLL_MS = 3000;
+  const BULK_RETRY_MS = 10000;
+  const BULK_TIMEOUT_MS = 8000;
+  let activeRoot = null;
+  let disposeProgress = null;
 
-  function canSendBulk() {
+  function readUser() {
     try {
-      const user = JSON.parse(localStorage.getItem("wa-dashboard-user") || "{}");
-      return Boolean(window.App?.hasCapability?.(user, "sendBulk"));
+      return JSON.parse(localStorage.getItem("wa-dashboard-user") || "{}") || {};
     } catch {
-      return false;
+      return {};
     }
   }
 
   function isActive(root) {
-    return root?.isConnected && !root.closest("#dashboard")?.classList.contains("hidden");
+    return activeRoot === root && root.isConnected && !root.closest("#dashboard")?.classList.contains("hidden");
+  }
+
+  function destroy() {
+    activeRoot = null;
+    disposeProgress?.();
+    disposeProgress = null;
   }
 
   function singlePanel(options, bulk) {
@@ -71,9 +81,8 @@
     </section>`;
   }
 
-  function bulkPanel(options) {
-    return `<section class="card" role="tabpanel" id="messaging-bulk" aria-labelledby="messaging-tab-bulk" hidden>
-      <form id="bulk-msg-form">
+  function bulkForms(options) {
+    return `<form id="bulk-msg-form">
         <div class="card-header"><h3>Prepare Bulk Send</h3></div>
         <div class="form-group">
           <label for="bulk-session">Session</label>
@@ -102,12 +111,27 @@
           <button type="button" class="btn btn-outline" id="bulk-back">Back to Edit</button>
           <button type="submit" class="btn btn-primary" id="bulk-send">Send Bulk</button>
         </div>
-      </form>
-      <p class="messaging-notice text-accent" id="bulk-result" role="status" tabindex="-1" hidden></p>
+      </form>`;
+  }
+
+  function bulkPanel(options, emptyState) {
+    return `<section class="card" role="tabpanel" id="messaging-bulk" aria-labelledby="messaging-tab-bulk" hidden>
+      ${options ? bulkForms(options) : `<p class="text-muted">${emptyState}</p>`}
+      <section class="messaging-broadcast" id="bulk-progress" aria-labelledby="bulk-progress-title" hidden>
+        <h3 id="bulk-progress-title" tabindex="-1">Broadcast Progress</h3>
+        <p class="text-sm messaging-hint" id="bulk-progress-sender"></p>
+        <p class="text-sm messaging-hint" id="bulk-progress-job"></p>
+        <p class="messaging-broadcast-summary" role="status">
+          <span class="badge" id="bulk-progress-state" hidden></span>
+          <span id="bulk-result"></span>
+        </p>
+        <progress id="bulk-progress-bar" aria-labelledby="bulk-progress-title" hidden></progress>
+        <p class="messaging-notice text-sm messaging-hint" id="bulk-progress-note" role="status" hidden></p>
+      </section>
     </section>`;
   }
 
-  function bindTabs(root) {
+  function bindTabs(root, onChange) {
     const tabs = [...root.querySelectorAll('[role="tab"]')];
     const activate = (selected) => {
       for (const tab of tabs) {
@@ -116,6 +140,7 @@
         tab.tabIndex = active ? 0 : -1;
         root.querySelector(`#${tab.getAttribute("aria-controls")}`).hidden = !active;
       }
+      onChange();
     };
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => activate(tab));
@@ -131,7 +156,7 @@
   }
 
   function notice(target, text = "") {
-    target.textContent = text;
+    if (target.textContent !== text) target.textContent = text;
     target.hidden = !text;
   }
 
@@ -244,14 +269,158 @@
     get("bulk-review-preview").replaceChildren(...items);
   }
 
-  function bindBulk(root, get) {
+  // Store only one job reference per account in this browser tab. Counts and
+  // permissions are always read from the current gateway, including on reload.
+  function restoreJob(key) {
+    try {
+      const ref = JSON.parse(sessionStorage.getItem(key) || "null");
+      if (typeof ref?.jobId !== "string" || typeof ref.sessionId !== "string") return null;
+      return /^[A-Za-z0-9_-]{1,96}$/.test(ref.jobId) && /^[A-Za-z0-9_-]{1,64}$/.test(ref.sessionId) ? ref : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveJob(key, ref) {
+    if (!key) return;
+    try {
+      if (ref) sessionStorage.setItem(key, JSON.stringify(ref));
+      else sessionStorage.removeItem(key);
+    } catch {
+      // The current page can still track the job without storage.
+    }
+  }
+
+  function broadcastState({ status, failed }) {
+    switch (status) {
+      case "pending": return ["Queued", "badge-info", false];
+      case "running": return ["In Progress", "badge-info", false];
+      case "completed": return failed
+        ? ["Completed with Errors", "badge-warning", true]
+        : ["Completed", "badge-success", true];
+      case "failed": return ["Failed", "badge-danger", true];
+      case "cancelled": return ["Cancelled", "badge-warning", true];
+      default: throw new Error("Unknown broadcast state");
+    }
+  }
+
+  function broadcastProgressView(get, sessions) {
+    const badge = get("bulk-progress-state");
+    const bar = get("bulk-progress-bar");
+    const result = get("bulk-result");
+    const hint = get("bulk-progress-note");
+    const showMessage = (text) => {
+      badge.hidden = true;
+      bar.hidden = true;
+      notice(result, text);
+      notice(hint);
+    };
+    return {
+      showStatus(data) {
+        const [label, style, terminal] = broadcastState(data);
+        notice(badge, label);
+        badge.className = `badge ${style}`;
+        bar.max = data.total;
+        bar.value = data.processed;
+        bar.hidden = false;
+        notice(result, `${data.processed} of ${data.total} processed · ${data.failed} failed`);
+        const unprocessed = data.total - data.processed;
+        notice(hint, terminal && unprocessed > 0 ? `${unprocessed} ${unprocessed === 1 ? "message was" : "messages were"} not processed.` : "");
+        return terminal;
+      },
+      showUnavailable(code) {
+        showMessage(code === "FORBIDDEN" ? "You no longer have access to this broadcast." : "Broadcast status is no longer available. It may have expired or the gateway may have restarted.");
+      },
+      showRetry() { notice(hint, "Could not refresh progress. Retrying…"); },
+      showJob(ref, queued) {
+        const sender = sessions.find((session) => (session.sessionId || session.id) === ref.sessionId);
+        const label = sender ? UI.sessionLabel(sender, sessions) : ref.sessionId;
+        get("bulk-progress-sender").textContent = `Sender: ${label}`;
+        get("bulk-progress-job").textContent = `Job: ${ref.jobId}`;
+        get("bulk-progress").hidden = false;
+        showMessage(queued ? "Broadcast queued. Checking progress…" : "Checking progress…");
+        if (queued && !get("messaging-bulk").hidden) get("bulk-progress-title").focus();
+      },
+    };
+  }
+
+  function bindBroadcastProgress(root, get, key, restored, sessions) {
+    const panel = get("messaging-bulk");
+    const view = broadcastProgressView(get, sessions);
+    let ref = null;
+    let done = false;
+    let timer;
+    let request;
+
+    const visible = () => isActive(root) && !panel.hidden && !document.hidden;
+    const stop = () => {
+      clearTimeout(timer);
+      request?.abort();
+      request = null;
+    };
+
+    async function poll(current) {
+      const controller = new AbortController();
+      request = controller;
+      const timeout = setTimeout(() => controller.abort(), BULK_TIMEOUT_MS);
+      let delay = BULK_POLL_MS;
+      try {
+        const path = `/sessions/${encodeURIComponent(current.sessionId)}/broadcast/${encodeURIComponent(current.jobId)}`;
+        const response = await API.request(path, { signal: controller.signal, cache: "no-store" });
+        if (request !== controller || !visible()) return;
+        if (response.success) done = view.showStatus(response.data);
+        else if (["BROADCAST_JOB_NOT_FOUND", "FORBIDDEN"].includes(response.code)) {
+          view.showUnavailable(response.code);
+          saveJob(key, null);
+          done = true;
+        } else throw new Error("Broadcast status unavailable");
+      } catch {
+        if (request !== controller || !visible()) return;
+        view.showRetry();
+        delay = BULK_RETRY_MS;
+      } finally {
+        clearTimeout(timeout);
+        if (request === controller) {
+          request = null;
+          if (visible() && !done) timer = setTimeout(sync, delay);
+        }
+      }
+    }
+
+    function sync() {
+      clearTimeout(timer);
+      if (!visible()) stop();
+      else if (ref && !done && !request) void poll(ref);
+    }
+
+    function track(next, queued = false) {
+      stop();
+      ref = next;
+      done = false;
+      view.showJob(next, queued);
+      if (queued) saveJob(key, next);
+      sync();
+    }
+
+    document.addEventListener("visibilitychange", sync);
+    if (restored) track(restored);
+    return {
+      sync,
+      track,
+      dispose() {
+        document.removeEventListener("visibilitychange", sync);
+        stop();
+      },
+    };
+  }
+
+  function bindBulk(root, get, trackBroadcast) {
     const editor = get("bulk-msg-form");
     const reviewForm = get("bulk-review-form");
     const session = get("bulk-session");
     const csv = get("bulk-data");
     const dataError = get("bulk-data-error");
     const reviewError = get("bulk-review-error");
-    const receipt = get("bulk-result");
     const send = get("bulk-send");
     const back = get("bulk-back");
     let reviewed = null;
@@ -268,13 +437,11 @@
     csv.addEventListener("input", () => {
       csv.removeAttribute("aria-invalid");
       notice(dataError);
-      notice(receipt);
     });
     back.addEventListener("click", () => edit(true));
     editor.addEventListener("submit", (event) => {
       event.preventDefault();
       if (!isActive(root) || editor.closest("[hidden]") || !session.value || pending) return;
-      notice(receipt);
       const parsed = parseBulkRows(csv.value);
       if (parsed.error) {
         notice(dataError, parsed.error);
@@ -320,8 +487,7 @@
         pending = false;
         csv.value = "";
         edit(false);
-        notice(receipt, `Broadcast queued. Job: ${jobId} · ${result.data.total} messages.`);
-        if (!get("messaging-bulk").hidden) receipt.focus();
+        trackBroadcast({ sessionId, jobId }, true);
       } catch {
         if (isActive(root)) uncertain();
       } finally {
@@ -335,11 +501,18 @@
   }
 
   window.MessagingPage = {
+    destroy,
     async render() {
+      destroy();
       const container = document.getElementById("page-content");
       UI.setHtml(container, '<div class="messaging-page"><div class="card text-muted" role="status">Loading sessions…</div></div>');
       const root = container.querySelector(".messaging-page");
-      const bulk = canSendBulk();
+      activeRoot = root;
+      const user = readUser();
+      const bulk = window.App?.hasCapability?.(user, "sendBulk");
+      const account = user?.id || user?.username;
+      const key = bulk && account ? `wa-dashboard-broadcast:${account}` : null;
+      const restored = key ? restoreJob(key) : null;
       let sessions;
       try {
         const result = await API.get("/sessions");
@@ -351,10 +524,11 @@
       }
       if (!isActive(root)) return;
       const connected = sessions.filter((session) => session.connected);
-      if (!connected.length) {
-        root.firstElementChild.textContent = bulk
-          ? "No connected sessions. Connect a session from Sessions before sending."
-          : "No connected sessions. Ask an administrator or manager to connect a session.";
+      const emptyState = bulk
+        ? "No connected sessions. Connect a session from Sessions before sending."
+        : "No connected sessions. Ask an administrator or manager to connect a session.";
+      if (!connected.length && !restored) {
+        root.firstElementChild.textContent = emptyState;
         return;
       }
       const options = connected.map((session) =>
@@ -365,11 +539,17 @@
           <button type="button" role="tab" id="messaging-tab-single" aria-selected="true" aria-controls="messaging-single">Single Message</button>
           <button type="button" role="tab" id="messaging-tab-bulk" aria-selected="false" aria-controls="messaging-bulk" tabindex="-1">Bulk Send</button>
         </div>` : ""}
-        ${singlePanel(options, bulk)}
-        ${bulk ? bulkPanel(options) : ""}`);
+        ${options ? singlePanel(options, bulk) : `<section class="card text-muted" id="messaging-single" role="tabpanel" aria-labelledby="messaging-tab-single">${emptyState}</section>`}
+        ${bulk ? bulkPanel(options, emptyState) : ""}`);
 
       const get = (id) => root.querySelector(`#${id}`);
-      const resetBulk = bulk ? bindBulk(root, get) : null;
+      const progress = bulk ? bindBroadcastProgress(root, get, key, restored, sessions) : null;
+      if (progress) {
+        disposeProgress = progress.dispose;
+        bindTabs(root, progress.sync);
+      }
+      if (!connected.length) return;
+      const resetBulk = progress ? bindBulk(root, get, progress.track) : null;
       const preferred = window.App?.resolveSelectedSession?.(connected) || connected[0].sessionId || connected[0].id;
       const picks = [...root.querySelectorAll("#msg-session, #bulk-session")];
       for (const pick of picks) {
@@ -381,7 +561,6 @@
           resetBulk?.();
         });
       }
-      if (bulk) bindTabs(root);
       bindSingle(root, get);
     },
   };

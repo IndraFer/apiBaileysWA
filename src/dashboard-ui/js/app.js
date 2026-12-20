@@ -66,6 +66,7 @@
       requires: "sendOutbound",
       needsSession: true,
       render: () => MessagingPage.render(),
+      destroy: () => MessagingPage.destroy(),
     },
     chatrooms: {
       title: "Chat Rooms",
@@ -234,6 +235,8 @@
     },
 
     showAuth() {
+      pages[currentPage]?.destroy?.();
+      currentPage = null;
       document.getElementById("auth-screen").classList.remove("hidden");
       document.getElementById("dashboard").classList.add("hidden");
       AuthUI.init();

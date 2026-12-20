@@ -88,7 +88,12 @@ import {
   resolveAutoReplyConfig,
 } from "@/services/autoReply";
 import { getAvatar } from "@/services/avatarCache";
-import { BroadcastLimitError, createBroadcastJob, listBroadcastJobs } from "@/services/broadcastQueue";
+import {
+  BroadcastLimitError,
+  createBroadcastJob,
+  getBroadcastJob,
+  listBroadcastJobs,
+} from "@/services/broadcastQueue";
 import {
   type ChatHandover,
   chatHandoverStatus,
@@ -1741,6 +1746,23 @@ dashboardApi.post(
     }
   },
 );
+
+/** Dashboard polling exposes counts only, not the queued messages or error details. */
+dashboardApi.get("/sessions/:sessionId/broadcast/:jobId", (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const sessionId = c.req.param("sessionId");
+  const denied = requireCapability(c, "sendBulk") ?? requireSessionAccess(c, sessionId);
+  if (denied) return error(c, "Cannot view this broadcast", denied.status);
+
+  const job = getBroadcastJob(c.req.param("jobId"));
+  if (!job || job.sessionId !== sessionId) {
+    return error(c, "Broadcast job not found", 404, "BROADCAST_JOB_NOT_FOUND");
+  }
+  return c.json({
+    success: true,
+    data: { status: job.status, processed: job.progress, total: job.total, failed: job.errors.length },
+  });
+});
 
 /**
  * GET /dashboard/api/sessions/:sessionId/chats
