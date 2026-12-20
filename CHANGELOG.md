@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.4] - 2026-12-20
+
+### Added
+
+- Show progress, failed counts, and the final status of the latest broadcast in the dashboard's Bulk Send tab.
+
 ## [4.1.3] - 2026-12-20
 
 ### Changed
