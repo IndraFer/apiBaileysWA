@@ -6,13 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.1] - 2026-12-20
+
 ### Changed
 
 - Update the dashboard favicon, serve it as `favicon.png`, and use matching artwork for the Apple Touch Icon.
+- Give the conversation more room in Chat Rooms. Move session, search, and chat-type controls into the list pane and put refresh settings in a dialog.
+- Update the social preview to highlight the portable, lightweight Messaging API Gateway. Keep the unofficial WhatsApp integration tagline.
 
 ### Fixed
 
 - Use the same Session dropdown and Create Key button for Session Keys and Global Send Keys. Only admins see Global Session in the dropdown.
+- Do not mark a conversation as read just by opening or reloading it in Chat Rooms.
+- Clear the chat list while switching sessions or chat types, so previous rooms cannot be selected during loading.
 
 ## [4.1.0] - 2026-12-19
 
