@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.2] - 2026-12-20
+
+### Changed
+
+- Show session status and connection guidance first on the Overview page. Keep all four routing charts visible when there is no activity and leave gateway diagnostics in a collapsible section.
+- Widen the Chat Rooms list on desktop and place Create Group next to the compact New message button.
+
 ## [4.1.1] - 2026-12-20
 
 ### Changed
