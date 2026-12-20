@@ -1734,9 +1734,20 @@ details[open] > summary::before {
   flex-wrap: wrap;
 }
 
-.chatrooms-list-actions .btn-primary {
+.chatrooms-list-buttons {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
   margin-inline-start: auto;
-  white-space: nowrap;
+}
+
+.chatrooms-list-buttons .btn-primary {
+  gap: 0.35rem;
+}
+
+.chatrooms-list-buttons .btn-icon {
+  inline-size: 2.5rem;
+  padding-inline: 0;
 }
 
 .chatrooms-mode-toggle {
@@ -1796,7 +1807,7 @@ details[open] > summary::before {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template: minmax(0, 1fr) / clamp(17rem, 28%, 21rem) minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / clamp(18.5rem, 34%, 23rem) minmax(0, 1fr);
   min-inline-size: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -3469,10 +3480,102 @@ details[open] > summary::before {
   margin-top: 0.75rem;
 }
 
-/* Overview analytics dashboard. */
-.dash-controls {
-  display: inline-flex;
+/* Overview: connection status first, with detailed charts and diagnostics on demand. */
+.overview-page {
+  display: grid;
+  gap: 1rem;
+}
+
+.overview-page .hidden {
+  display: none;
+}
+
+.overview-page > .card,
+.dash-grid > .card {
+  min-inline-size: 0;
+}
+
+.dash-header {
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.dash-attention {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-start: 0.75rem;
+  padding: 0.7rem 0.75rem;
+  background: var(--bg-secondary);
+  border-inline-start: 3px solid var(--warning);
+  border-radius: var(--radius-sm);
+}
+
+.dash-attention h4,
+.dash-diagnostics-content h4,
+.dash-grid h4 {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.dash-activity-details {
+  margin-block-start: 0.75rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.dash-disclosure {
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dash-disclosure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0.2rem;
+}
+
+.dash-disclosure .badge {
+  margin-inline-start: 0.65rem;
+}
+
+.dash-activity-details > .dash-disclosure {
+  min-block-size: 44px;
+  align-content: center;
+  font-size: 0.85rem;
+}
+
+.dash-diagnostics-content {
+  display: grid;
+  gap: 1rem;
+  margin-block-start: 1rem;
+}
+
+.dash-diagnostics-content h4 {
+  margin-block-end: 0.5rem;
+}
+
+.dash-chart-content {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.dash-chart-status {
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+.dash-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 0.5rem;
 }
 
@@ -3486,8 +3589,7 @@ details[open] > summary::before {
 .dash-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin-bottom: 1rem;
+  gap: 0.75rem;
 }
 
 .dash-grid .card {
@@ -3507,7 +3609,7 @@ details[open] > summary::before {
 
 .dash-health {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
   gap: 0.75rem;
 }
 
@@ -3519,6 +3621,18 @@ details[open] > summary::before {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-input);
+}
+
+.dash-health-item dt {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+.dash-health-item dd {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
 }
 
 .dash-health-ok {
@@ -3540,6 +3654,28 @@ details[open] > summary::before {
 @media (max-width: 900px) {
   .dash-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .overview-page dl.dash-health {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.45rem;
+  }
+
+  .overview-page dl .dash-health-item {
+    padding: 0.5rem;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 350px) {
+  .overview-page dl.dash-health {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .overview-page dl .dash-health-item:last-child {
+    grid-column: 1 / -1;
   }
 }
 

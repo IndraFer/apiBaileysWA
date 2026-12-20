@@ -1,4 +1,4 @@
-/** Overview Page — analytics dashboard */
+/** Overview Page — session status and gateway analytics */
 (() => {
   const POLL_MS = 20000;
   const FOCUS_MIN_GAP_MS = 5000;
@@ -9,39 +9,30 @@
     charts: {},
     timer: null,
     stream: null,
-    lastRefresh: 0,
-    loading: false,
+    view: null,
     onVisibility: null,
   };
 
-  const ICONS = {
-    chat: '<path d="M3 21l1.65-3.8a9 9 0 1 1 3.4 2.9L3 21"/>',
-    check:
-      '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
-    warning:
-      '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
-    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
-    bolt: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
-    timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2"/><path d="M9 2h6"/>',
-  };
-
-  function icon(name) {
-    return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.chat}</svg>`;
+  function isActive(view) {
+    return (
+      state.view === view &&
+      view?.root.isConnected &&
+      !view.root.closest("#dashboard")?.classList.contains("hidden")
+    );
   }
 
-  function statCard(tone, iconName, label, value, hint = "") {
-    return `<div class="stat-card">
-      <div class="stat-icon ${tone}">${icon(iconName)}</div>
-      <div class="stat-info">
-        <h4>${label}</h4>
-        <div class="stat-value">${value}</div>
-        ${hint ? `<small class="text-muted">${hint}</small>` : ""}
-      </div>
-    </div>`;
+  function setText(id, text) {
+    const element = document.getElementById(id);
+    if (element) element.textContent = text;
+  }
+
+  function destroyCharts() {
+    for (const chart of Object.values(state.charts)) chart?.destroy?.();
+    state.charts = {};
   }
 
   function escapeHtml(value) {
-    return String(value || "")
+    return String(value ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -73,118 +64,225 @@
     };
   }
 
+  function dailyAxisLabels({ days, generatedAt }) {
+    const end = new Date(generatedAt ?? Date.now());
+    return Array.from({ length: days }, (_, index) => {
+      const day = new Date(end);
+      day.setUTCDate(end.getUTCDate() - days + index + 1);
+      return day.toISOString().slice(5, 10);
+    });
+  }
+
+  // Keep the chart frame visible without inserting an artificial slice.
+  function emptyRoutingRing(color) {
+    return {
+      id: "emptyRoutingRing",
+      beforeDatasetsDraw(chart) {
+        const arc = chart.getDatasetMeta(0).data[0];
+        if (!arc || arc.outerRadius <= arc.innerRadius) return;
+        const { ctx } = chart;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = arc.outerRadius - arc.innerRadius;
+        ctx.beginPath();
+        ctx.arc(arc.x, arc.y, (arc.outerRadius + arc.innerRadius) / 2, 0, 2 * Math.PI);
+        ctx.stroke();
+        ctx.restore();
+      },
+    };
+  }
+
   window.OverviewPage = {
     async render() {
       UI.setHtml(
         document.getElementById("page-content"),
         `
-        <div class="stats-grid cols-3" id="dash-kpis">
-          ${Array.from({ length: 6 })
-            .map(
-              () =>
-                '<div class="stat-card"><div class="skeleton skeleton-card w-full"></div></div>',
-            )
-            .join("")}
-        </div>
-
-        <div class="dash-grid">
-          <div class="card">
-            <div class="card-header"><h3>Routing Decisions</h3></div>
-            <div class="dash-chart"><canvas id="chart-routing"></canvas></div>
-            <p class="dash-note">Since restart. "Skipped" is a routing outcome, not a human reply.</p>
-          </div>
-          <div class="card">
-            <div class="card-header"><h3>Hourly Activity (24h)</h3></div>
-            <div class="dash-chart"><canvas id="chart-hourly"></canvas></div>
-          </div>
-          <div class="card">
-            <div class="card-header">
-              <h3>Daily Trend</h3>
-              <div class="dash-controls">
-                <select id="dash-range" class="input">
-                  <option value="7">Last 7 days</option>
-                  <option value="30">Last 30 days</option>
-                </select>
-                <button class="btn btn-outline btn-sm" id="dash-refresh" type="button">Refresh</button>
-              </div>
+        <div class="overview-page" id="overview-page">
+          <section class="card" aria-labelledby="dash-status-heading">
+            <div class="card-header dash-header">
+              <h3 id="dash-status-heading">Session Status</h3>
+              <button class="btn btn-outline btn-sm" id="dash-refresh" type="button">Refresh</button>
             </div>
-            <div class="dash-chart"><canvas id="chart-daily"></canvas></div>
-          </div>
-          <div class="card">
-            <div class="card-header"><h3>Top Sessions</h3></div>
-            <div class="dash-chart"><canvas id="chart-top"></canvas></div>
-          </div>
-        </div>
+            <p class="dash-load-status text-sm text-muted" id="dash-load-status" role="status">Loading overview…</p>
+            <div id="dash-sessions" class="hidden">
+              <dl class="dash-health">
+                <div class="dash-health-item"><dt>Connected</dt><dd id="dash-connected">—</dd></div>
+                <div class="dash-health-item"><dt>Disconnected</dt><dd id="dash-disconnected">—</dd></div>
+                <div class="dash-health-item"><dt>Gateway Uptime</dt><dd id="dash-uptime">—</dd></div>
+              </dl>
+              <div class="dash-attention hidden" id="dash-attention">
+                <div>
+                  <h4 id="dash-attention-title"></h4>
+                  <p class="text-sm text-muted" id="dash-attention-text"></p>
+                </div>
+                <button class="btn btn-outline btn-sm hidden" id="dash-view-sessions" type="button">View Sessions</button>
+              </div>
+              <p class="dash-note" id="dash-session-note">Counts cover active connections for your account.</p>
+            </div>
+          </section>
 
-        <div class="card hidden" id="dash-server-health-card">
-          <div class="card-header"><h3>Server Health</h3></div>
-          <div id="dash-server-health"></div>
-        </div>
+          <section class="card hidden" id="dash-activity" aria-labelledby="dash-activity-heading">
+            <div class="card-header"><h3 id="dash-activity-heading">Routing Activity</h3></div>
+            <dl class="dash-health">
+              <div class="dash-health-item"><dt>AI Replies</dt><dd id="dash-ai-replies">—</dd></div>
+              <div class="dash-health-item"><dt>Average AI Latency</dt><dd id="dash-ai-latency">—</dd></div>
+              <div class="dash-health-item"><dt>Routing Failures</dt><dd id="dash-routing-failures">—</dd></div>
+            </dl>
+            <p class="dash-note">These counters reset when the gateway restarts.</p>
+            <details class="dash-activity-details" id="dash-charts" open>
+              <summary class="dash-disclosure">Routing Charts</summary>
+              <div class="dash-chart-content">
+                <div class="dash-controls">
+                  <label for="dash-range" class="text-sm text-muted">History Range</label>
+                  <select id="dash-range" class="input">
+                    <option value="7">Last 7 Days</option>
+                    <option value="30">Last 30 Days</option>
+                  </select>
+                </div>
+                <p class="dash-chart-status hidden" id="dash-chart-status" role="status"></p>
+                <div class="dash-grid hidden" id="dash-chart-grid">
+                  <div class="card">
+                    <div class="card-header"><h4>Routing Decisions</h4></div>
+                    <div class="dash-chart"><canvas id="chart-routing" role="img" aria-label="Routing decisions since restart"></canvas></div>
+                    <p class="dash-note">Since restart. Skipped means the router did not reply.</p>
+                  </div>
+                  <div class="card">
+                    <div class="card-header"><h4>Hourly Activity (24h)</h4></div>
+                    <div class="dash-chart"><canvas id="chart-hourly" role="img" aria-label="Hourly AI replies and skips"></canvas></div>
+                  </div>
+                  <div class="card">
+                    <div class="card-header"><h4>Daily Trend</h4></div>
+                    <div class="dash-chart"><canvas id="chart-daily" role="img" aria-label="Daily AI replies and skips"></canvas></div>
+                  </div>
+                  <div class="card">
+                    <div class="card-header"><h4>Top Sessions</h4></div>
+                    <div class="dash-chart"><canvas id="chart-top" role="img" aria-label="Top sessions by AI replies and skips"></canvas></div>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </section>
 
-        <div class="card" id="dash-health-card">
-          <div class="card-header"><h3>Health</h3></div>
-          <div id="dash-health" class="dash-health"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header"><h3>Server Information</h3></div>
-          <div id="dash-server"><div class="skeleton skeleton-text"></div></div>
+          <details class="card hidden dash-diagnostics" id="dash-diagnostics">
+            <summary class="dash-disclosure">
+              Gateway Diagnostics<span class="badge badge-warning hidden" id="dash-dlq-count"></span>
+            </summary>
+            <div class="dash-diagnostics-content">
+              <section class="hidden" id="dash-server-health-card">
+                <h4>Server Health</h4>
+                <div id="dash-server-health"></div>
+              </section>
+              <section class="hidden" id="dash-health-card">
+                <h4>Integration Health</h4>
+                <div id="dash-health" class="dash-health"></div>
+              </section>
+              <section>
+                <h4>Server Information</h4>
+                <div id="dash-server"></div>
+              </section>
+            </div>
+          </details>
         </div>`,
       );
 
-      document.getElementById("dash-range")?.addEventListener("change", (event) => {
-        state.days = Number(event.target.value) || 7;
+      const view = {
+        root: document.getElementById("overview-page"),
+        data: null,
+        lastAttempt: 0,
+        loading: false,
+      };
+      state.view = view;
+      const range = document.getElementById("dash-range");
+      range.value = String(state.days);
+      range.addEventListener("change", () => {
+        state.days = Number(range.value) || 7;
         void this.refresh(true);
       });
-      document
-        .getElementById("dash-refresh")
-        ?.addEventListener("click", () => void this.refresh(true));
+      document.getElementById("dash-charts").addEventListener("toggle", (event) => {
+        if (!isActive(view)) return;
+        if (event.currentTarget.open && view.data) this.renderCharts(view.data);
+        else destroyCharts();
+      });
+      document.getElementById("dash-refresh").addEventListener("click", () => void this.refresh(true));
+      document.getElementById("dash-view-sessions").addEventListener("click", () => window.App.navigate("sessions"));
 
       await this.refresh(true);
-      this.startLive();
+      if (isActive(view)) this.startLive();
     },
 
     async refresh(force = false) {
-      if (state.loading) return;
-      if (!force && Date.now() - state.lastRefresh < 2000) return;
-      state.loading = true;
+      const view = state.view;
+      if (!isActive(view) || view.loading) return;
+      if (!force && Date.now() - view.lastAttempt < 2000) return;
+      const days = state.days;
+      view.loading = true;
+      view.lastAttempt = Date.now();
+      const status = document.getElementById("dash-load-status");
       try {
-        const [overview, stats] = await Promise.all([
-          API.get(`/overview?days=${state.days}`),
+        const [overviewRequest, statsRequest] = await Promise.allSettled([
+          API.get(`/overview?days=${days}`),
           API.get("/stats"),
         ]);
-        if (!overview.success) return;
-        state.lastRefresh = Date.now();
-        this.renderData(overview.data);
-        if (stats.success) this.renderServer(stats.data);
+        if (!isActive(view) || days !== state.days) return;
+        const overview = overviewRequest.status === "fulfilled" ? overviewRequest.value : null;
+        if (!overview?.success) {
+          status.textContent = view.data
+            ? "Could not refresh the overview. Showing the last loaded data."
+            : "Could not load the overview. Choose Refresh to try again.";
+          status.classList.remove("hidden");
+          return;
+        }
+        view.data = overview.data;
+        status.classList.add("hidden");
+        this.renderData(view.data);
+        const stats = statsRequest.status === "fulfilled" ? statsRequest.value : null;
+        if (stats?.success) this.renderServer(stats.data);
+        else setText("dash-server", "Server information is currently unavailable.");
       } finally {
-        state.loading = false;
+        view.loading = false;
+        // A change made during an in-flight request wins over its old range.
+        if (days !== state.days && isActive(view)) void this.refresh(true);
       }
     },
 
     renderData(data) {
       const k = data.kpis;
-      UI.setHtml(
-        document.getElementById("dash-kpis"),
-        [
-          statCard("green", "chat", "Total Sessions", k.sessions),
-          statCard("blue", "check", "Connected", k.connected),
-          statCard("amber", "warning", "Disconnected", k.disconnected),
-          statCard("red", "bolt", "Uptime", formatUptime(k.uptimeSeconds)),
-          statCard("green", "clock", "AI Replies", k.aiReplies, "since restart"),
-          statCard(
-            "blue",
-            "timer",
-            "Avg Latency",
-            k.avgLatencyMs ? `${(k.avgLatencyMs / 1000).toFixed(1)}s` : "—",
-            `${k.failures} failure(s)`,
-          ),
-        ].join(""),
-      );
-
+      setText("dash-connected", k.connected);
+      setText("dash-disconnected", k.disconnected);
+      setText("dash-uptime", formatUptime(k.uptimeSeconds));
+      setText("dash-ai-replies", k.aiReplies);
+      setText("dash-ai-latency", k.avgLatencyMs ? `${(k.avgLatencyMs / 1000).toFixed(1)}s` : "—");
+      setText("dash-routing-failures", k.failures);
+      this.renderAttention(data);
+      for (const id of ["dash-sessions", "dash-activity", "dash-diagnostics"]) {
+        document.getElementById(id).classList.remove("hidden");
+      }
       this.renderServerHealth(data.serverHealth);
       this.renderHealth(data.health);
-      this.renderCharts(data);
+      if (document.getElementById("dash-charts").open) this.renderCharts(data);
+    },
+
+    renderAttention(data) {
+      const { kpis, meta, serverHealth } = data;
+      const canManageSessions = meta.role === "admin" || meta.role === "manager";
+      const stopped = Number(serverHealth?.sessions.closed || 0);
+      const offline = kpis.disconnected + stopped > 0;
+      const needsAttention = kpis.connected === 0 || offline;
+      const display = document.getElementById("dash-attention");
+      display.classList.toggle("hidden", !needsAttention);
+      document.getElementById("dash-view-sessions").classList.toggle("hidden", !canManageSessions || !needsAttention);
+      setText("dash-attention-title", kpis.connected === 0 ? "No Connected Sessions" : "Some Sessions Are Offline");
+      setText("dash-attention-text", canManageSessions
+        ? "Check Sessions to connect a number or review offline connections."
+        : "Ask an administrator or manager to check the connection.");
+      setText("dash-session-note", stopped
+        ? `Counts cover active connections. ${stopped} saved ${stopped === 1 ? "session is" : "sessions are"} not running.`
+        : "Counts cover active connections for your account.");
+
+      const deadLetters = Number(serverHealth?.queue.deadLetters || 0);
+      const badge = document.getElementById("dash-dlq-count");
+      badge.textContent = `${deadLetters >= 500 ? "500+" : deadLetters} Dead ${deadLetters === 1 ? "Letter" : "Letters"}`;
+      badge.classList.toggle("hidden", deadLetters === 0);
     },
 
     renderServer(stats) {
@@ -197,13 +295,13 @@
 
       UI.setHtml(
         target,
-        `<table>
+        `<div class="table-wrapper"><table>
           ${restricted ? row("System Info", '<span class="badge badge-warning">ADMIN ONLY</span>') : row("Environment", `<span class="badge badge-info">${escapeHtml(stats.environment)}</span>`)}
-          ${restricted ? "" : row("Redis", `<span class="badge ${stats.redisEnabled ? "badge-success" : "badge-warning"}">${stats.redisEnabled ? "CONNECTED" : "DISABLED"}</span>`)}
+          ${restricted ? "" : row("Redis", `<span class="badge ${stats.redisEnabled ? "badge-success" : "badge-warning"}">${stats.redisEnabled ? "ENABLED" : "DISABLED"}</span>`)}
           ${restricted ? "" : row("Memory (RSS)", `${(mem.rss / 1024 / 1024).toFixed(1)} MB`)}
           ${restricted ? "" : row("Memory (Heap)", `${(mem.heapUsed / 1024 / 1024).toFixed(1)} / ${(mem.heapTotal / 1024 / 1024).toFixed(1)} MB`)}
           ${row("Version", escapeHtml(stats.version))}
-        </table>`,
+        </table></div>`,
       );
     },
 
@@ -341,26 +439,27 @@
     },
 
     renderCharts(data) {
-      if (typeof window.Chart !== "function") {
-        for (const id of ["chart-routing", "chart-hourly", "chart-daily", "chart-top"]) {
-          const canvas = document.getElementById(id);
-          if (!canvas) continue;
-          const fallback = document.createElement("p");
-          fallback.className = "text-muted text-sm";
-          fallback.textContent = "Charts need the CDN; the numbers are authoritative.";
-          canvas.replaceWith(fallback);
-        }
-        return;
-      }
-
-      for (const chart of Object.values(state.charts)) chart?.destroy?.();
-      state.charts = {};
+      destroyCharts();
+      const routingTotals = [data.routing.ai, data.routing.static, data.routing.skipped, data.routing.failed];
+      const hasDecisions = routingTotals.some(Boolean);
+      const hasDaily = data.daily.some(({ ai, skipped }) => ai || skipped);
+      const hasActivity = hasDecisions || hasDaily ||
+        data.hourly.some(({ ai, skipped }) => ai || skipped) ||
+        data.topSessions.some(({ ai, skipped }) => ai || skipped);
+      const chartAvailable = typeof window.Chart === "function";
+      const status = document.getElementById("dash-chart-status");
+      status.textContent = !chartAvailable
+        ? "Charts could not load. The counts above are still available."
+        : hasActivity ? "" : "No routing data to plot yet.";
+      status.classList.toggle("hidden", !status.textContent);
+      document.getElementById("dash-chart-grid").classList.toggle("hidden", !chartAvailable);
+      if (!chartAvailable) return;
 
       const color = chartColors();
       const base = {
         responsive: true,
         maintainAspectRatio: false,
-        animation: { duration: 250 },
+        animation: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? false : { duration: 250 },
         plugins: { legend: { labels: { color: color.text, boxWidth: 12 } } },
       };
 
@@ -372,18 +471,14 @@
             labels: ["AI", "Static", "Skipped", "Failed"],
             datasets: [
               {
-                data: [
-                  data.routing.ai,
-                  data.routing.static,
-                  data.routing.skipped,
-                  data.routing.failed,
-                ],
+                data: routingTotals,
                 backgroundColor: [color.accent, color.info, color.warn, color.danger],
                 borderWidth: 0,
               },
             ],
           },
           options: { ...base, cutout: "62%" },
+          plugins: hasDecisions ? [] : [emptyRoutingRing(color.grid)],
         });
       }
 
@@ -432,7 +527,7 @@
         state.charts.daily = new window.Chart(dailyCanvas, {
           type: "line",
           data: {
-            labels: data.daily.map((row) => row.day.slice(5)),
+            labels: data.daily.length ? data.daily.map((row) => row.day.slice(5)) : dailyAxisLabels(data.meta),
             datasets: [
               {
                 label: "AI",
@@ -503,27 +598,33 @@
      */
     startLive() {
       this.stopLive();
+      const view = state.view;
+      if (!isActive(view)) return;
 
-      state.onVisibility = () => {
-        if (document.hidden) {
-          this.stopLive();
-          return;
-        }
-        if (Date.now() - state.lastRefresh < FOCUS_MIN_GAP_MS) return;
-        void this.refresh(true);
-        this.startLive();
-      };
-      document.addEventListener("visibilitychange", state.onVisibility);
+      if (!state.onVisibility) {
+        state.onVisibility = () => {
+          if (document.hidden) {
+            this.stopLive();
+            return;
+          }
+          if (Date.now() - view.lastAttempt >= FOCUS_MIN_GAP_MS) void this.refresh(true);
+          this.startLive();
+        };
+        document.addEventListener("visibilitychange", state.onVisibility);
+      }
+      if (document.hidden) return;
 
       state.timer = setInterval(() => {
-        if (!document.hidden) void this.refresh();
+        if (!isActive(view)) this.stopLive();
+        else if (!document.hidden) void this.refresh();
       }, POLL_MS);
 
+      if (!window.App.hasCapability({ role: view.data?.meta.role }, "viewEvents")) return;
       try {
         state.stream = new EventSource("/dashboard/api/events/stream");
         state.stream.addEventListener("baileys-event", () => {
-          if (document.hidden) return;
-          if (Date.now() - state.lastRefresh < EVENT_MIN_GAP_MS) return;
+          if (document.hidden || !isActive(view)) return;
+          if (Date.now() - view.lastAttempt < EVENT_MIN_GAP_MS) return;
           void this.refresh(true);
         });
       } catch {
@@ -539,11 +640,11 @@
     },
 
     destroy() {
+      state.view = null;
       this.stopLive();
       if (state.onVisibility) document.removeEventListener("visibilitychange", state.onVisibility);
       state.onVisibility = null;
-      for (const chart of Object.values(state.charts)) chart?.destroy?.();
-      state.charts = {};
+      destroyCharts();
     },
   };
 })();

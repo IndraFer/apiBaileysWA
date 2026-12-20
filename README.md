@@ -42,18 +42,23 @@ Release history lives in [CHANGELOG.md](CHANGELOG.md); this README stays version
 
 ### Overview dashboard
 
-The first dashboard page is an analytics view, not a status table:
-
-- **KPIs**: sessions connected, AI replies, skipped routing decisions, average
-  latency, failures.
+Overview puts **Session Status** first: connected and disconnected sessions,
+gateway uptime, and guidance when no session is connected. **Routing Activity**
+shows AI replies, average AI latency, and routing failures, followed by four
+charts:
 - **Routing Decisions** (donut): AI, static, skipped, failed. "Skipped" counts
   inbound messages the router declined to answer (human-owned chat, AI off,
   outside its window) — it is **not** a count of messages a human sent.
 - **Hourly Activity** (stacked bars): the 24 in-memory buckets.
 - **Daily Trend** (line): persisted daily totals, 7 or 30 days.
-- **Top Sessions** (horizontal bars) and **Recent Decisions** (table).
-- **Health**: webhook delivery rate, dead letters, memory scopes, Redis — hidden
-  for assistants, who have no integrations to monitor.
+- **Top Sessions** (horizontal bars): sessions ranked by AI replies and skips.
+
+Charts stay visible with empty axes or a neutral ring when there is nothing to
+plot. Use **History Range** to change the daily trend and availability window.
+Expand **Gateway Diagnostics** for operational details:
+
+- **Integration Health**: webhook delivery rate, dead letters, memory scopes,
+  and Redis configuration. Hidden for assistants.
 - **Server Health** (admin): availability from the daily API history against a
   99.5% target, and P50/P95/P99 latency split by surface — `API` (request to
   response), `sendMessage` (Baileys promise) and `inbound` (message received to

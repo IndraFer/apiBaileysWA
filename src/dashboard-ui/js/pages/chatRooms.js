@@ -1069,10 +1069,15 @@
                     <button type="button" class="chatrooms-mode-btn active" data-mode="personal" aria-pressed="true" ${selectedSessionId ? "" : "disabled"}>Personal</button>
                     <button type="button" class="chatrooms-mode-btn" data-mode="groups" aria-pressed="false" ${selectedSessionId ? "" : "disabled"}>Groups</button>
                   </div>
-                  <button class="btn btn-primary btn-sm" id="chatrooms-new-message" type="button" ${selectedSessionId ? "" : "disabled"}>New Message</button>
-                  ${can("manageGroups") ? `<button class="btn btn-outline btn-icon hidden" id="chatrooms-create-group" type="button" title="Create Group" aria-label="Create Group" ${selectedSessionId ? "" : "disabled"}>
-                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m18-13v6m-3-3h6"/><circle cx="9" cy="7" r="4"/></svg>
-                  </button>` : ""}
+                  <div class="chatrooms-list-buttons">
+                    ${can("manageGroups") ? `<button class="btn btn-outline btn-icon hidden" id="chatrooms-create-group" type="button" title="Create Group" aria-label="Create Group" ${selectedSessionId ? "" : "disabled"}>
+                      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m18-13v6m-3-3h6"/><circle cx="9" cy="7" r="4"/></svg>
+                    </button>` : ""}
+                    <button class="btn btn-primary btn-sm" id="chatrooms-new-message" type="button" title="New Message" aria-label="New Message" ${selectedSessionId ? "" : "disabled"}>
+                      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                      <span>New</span>
+                    </button>
+                  </div>
                 </div>
               </div>
               <div class="chatrooms-list" id="chatrooms-sidebar"><div class="chatrooms-empty" role="status">Loading chats…</div></div>
@@ -1526,7 +1531,7 @@
             ? '<div class="chatrooms-empty"><strong>No Matching Chats</strong><span>Try another name or clear the search.</span></div>'
             : selectedMode === "groups"
               ? '<div class="chatrooms-empty"><strong>No Groups Yet</strong><span>Groups for this WhatsApp session will appear here.</span></div>'
-              : '<div class="chatrooms-empty"><strong>No Chats Yet</strong><span>Use New Message to start a conversation.</span></div>',
+              : '<div class="chatrooms-empty"><strong>No Chats Yet</strong><span>Use New to start a conversation.</span></div>',
         );
         if (!selectedJid) {
           UI.setHtml(
