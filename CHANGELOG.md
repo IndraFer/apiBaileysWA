@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.3] - 2026-12-20
+
+### Changed
+
+- Separate Single Message and Bulk Send into tabs. Review the sender, counts, and message preview before queuing a bulk send.
+
+### Fixed
+
+- Queue dashboard bulk messages through the existing broadcast service instead of the single-send endpoint.
+
 ## [4.1.2] - 2026-12-20
 
 ### Changed
