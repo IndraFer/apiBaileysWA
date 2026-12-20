@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.1.5] - 2026-12-21
+
+### Changed
+
+- Move Handover Auto-Resume help to an info button and use dashboard switches for group messaging, pairing codes, and backup media options.
+- Align dashboard switches with their main labels, keeping help text below.
+
 ## [4.1.4] - 2026-12-20
 
 ### Added
