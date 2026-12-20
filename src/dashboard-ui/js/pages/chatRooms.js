@@ -596,7 +596,12 @@
     const canManageGroup = can("manageGroups");
     const room = roomState[normalizeJid(jid)];
     const handover = room?.handover;
+    const showTakeover = anchor.id === "chatroom-menu" && compactChat.matches && can("replyIncoming");
+    const held = Number(takeoverMap[jid] || 0) > Date.now();
     const items = [
+      ...(showTakeover && (!handover || handover.status === "needs_human")
+        ? [{ action: "takeover", label: !handover && held ? "Release" : "Take Over", icon: '<path d="M12 22s7-3.5 7-11V5l-7-3-7 3v6c0 7.5 7 11 7 11z"/>' }]
+        : []),
       {
         action: "reload",
         label: "Reload",
@@ -686,9 +691,10 @@
         })
         .join(""),
     );
-    menu.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - (items.length * 42 + 20)))}px`;
-    menu.style.left = `${Math.min(rect.left, window.innerWidth - 190)}px`;
     document.body.appendChild(menu);
+    const { width, height } = menu.getBoundingClientRect();
+    menu.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8))}px`;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
     chatMenuElement = menu;
 
     menu.querySelectorAll("[data-action]").forEach((button) => {
@@ -704,9 +710,11 @@
       if (!menu.contains(event.target)) closeChatMenu();
     };
     const onKey = (event) => {
-      if (event.key === "Escape") closeChatMenu();
+      if (event.key !== "Escape") return;
+      closeChatMenu();
+      anchor.focus();
     };
-    setTimeout(() => document.addEventListener("click", onOutside), 0);
+    document.addEventListener("click", onOutside);
     document.addEventListener("keydown", onKey);
     chatMenuCleanup = () => {
       document.removeEventListener("click", onOutside);
@@ -726,6 +734,11 @@
       );
       if (!result.success) Toast.error(result.message || "Could not update chat pin");
       else if (sessionId === selectedSessionId) await page.loadChatList(false);
+      return;
+    }
+
+    if (action === "takeover") {
+      if (jid === selectedJid) await page.toggleTakeover(jid);
       return;
     }
 
@@ -1012,7 +1025,6 @@
     },
 
     async render() {
-      const pollCfg = loadPollingConfig();
       const sessions = await this.getSessions();
       latestSessions = sessions;
       selectedSessionId =
@@ -1032,91 +1044,47 @@
       UI.setHtml(
         document.getElementById("page-content"),
         `
-			<div class="chatrooms-page">
-				<div class="chatrooms-toolbar">
-					<div class="chatrooms-toolbar-controls">
-						<div class="form-group chatrooms-session-group">
-							<label for="chatrooms-session">Session</label>
-							<select id="chatrooms-session" ${selectedSessionId ? "" : "disabled"}>
-							${
-                sessions.length
-                  ? sessions
-                      .map(
-                        (s) =>
-                          `<option value="${escapeHtml(s.sessionId || s.id)}">${escapeHtml(UI.sessionLabel(s, sessions))}</option>`,
-                      )
-                      .join("")
-                  : "<option>No connected sessions</option>"
-              }
-							</select>
-						</div>
-						<div class="chatrooms-mode-toggle" id="chatrooms-mode-toggle">
-							<button class="chatrooms-mode-btn active" data-mode="personal">Personal</button>
-							<button class="chatrooms-mode-btn" data-mode="groups">Groups</button>
-						</div>
-						<div class="form-group chatrooms-search-group">
-							<label for="chatrooms-search">Search Chat</label>
-							<input type="text" id="chatrooms-search" placeholder="Search by name / JID" />
-						</div>
-
-						<div class="chatrooms-toolbar-actions">
-						<div class="chatrooms-action-buttons">
-							<button class="btn btn-outline btn-icon" id="chatrooms-polling-toggle" type="button" title="Polling settings" aria-label="Polling settings" ${selectedSessionId ? "" : "disabled"}>
-								<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-									<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
-									<line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
-									<line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
-									<line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
-								</svg>
-							</button>
-							<button class="btn btn-outline btn-icon" id="chatrooms-refresh" title="Refresh chat list" aria-label="Refresh chat list" ${selectedSessionId ? "" : "disabled"}>
-								<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-									<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-								</svg>
-							</button>
-							${can("manageGroups") ? `<button class="btn btn-outline hidden" id="chatrooms-create-group" type="button" title="Create group" aria-label="Create group" ${selectedSessionId ? "" : "disabled"}>+ Group</button>` : ""}
-						</div>
-							<span class="badge badge-info" id="polling-mode-badge" title="Polling interval">POLL 5 sec</span>
-						</div>
-					</div>
-
-					<div class="chatrooms-toolbar-primary">
-						<button class="btn btn-primary" id="chatrooms-new-message" type="button" ${selectedSessionId ? "" : "disabled"}>+ New Message</button>
-					</div>
-				</div>
-
-				<div class="chatrooms-polling-panel-row" id="chatrooms-polling-panel-row" hidden>
-					<div class="chatrooms-polling-panel" id="chatrooms-polling-panel">
-						<div class="form-group chatrooms-polling-group">
-							<label>Polling (ms)</label>
-							<div class="chatrooms-polling-controls">
-								<div class="chatrooms-polling-inputs">
-									<input type="number" id="poll-active-ms" min="1500" max="20000" value="${pollCfg.activeMs}" title="Active tab interval" placeholder="Active" />
-									<input type="number" id="poll-idle-ms" min="5000" max="120000" value="${pollCfg.idleMs}" title="Background tab interval" placeholder="Idle" />
-								</div>
-								<button class="btn btn-outline btn-sm" id="poll-apply-btn" type="button">Apply</button>
-							</div>
-							<p class="chatrooms-polling-help">Left input is for active tab interval, right input is for background interval.</p>
-						</div>
-					</div>
-				</div>
-
-				<div class="chatrooms-layout">
-					<aside class="chatrooms-sidebar" id="chatrooms-sidebar"></aside>
-					<section class="chatrooms-main" id="chatrooms-main"></section>
-				</div>
-			</div>`,
+        <div class="chatrooms-page">
+          <div class="chatrooms-layout">
+            <aside class="chatrooms-sidebar" aria-label="Conversations">
+              <div class="chatrooms-list-controls">
+                <div class="chatrooms-list-row">
+                  <select class="input" id="chatrooms-session" aria-label="Session" ${selectedSessionId ? "" : "disabled"}>
+                    ${sessions.length ? sessions.map(
+                      (s) => `<option value="${escapeHtml(s.sessionId || s.id)}">${escapeHtml(UI.sessionLabel(s, sessions))}</option>`,
+                    ).join("") : "<option>No connected sessions</option>"}
+                  </select>
+                  <button class="btn btn-outline btn-icon" id="chatrooms-polling-toggle" type="button" title="Refresh Settings" aria-label="Refresh Settings" ${selectedSessionId ? "" : "disabled"}>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/></svg>
+                  </button>
+                </div>
+                <div class="chatrooms-list-row">
+                  <input class="input" type="search" id="chatrooms-search" aria-label="Search Chats" placeholder="Search chats…" ${selectedSessionId ? "" : "disabled"} />
+                  <button class="btn btn-outline btn-icon" id="chatrooms-refresh" type="button" title="Refresh Chats" aria-label="Refresh Chats" ${selectedSessionId ? "" : "disabled"}>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                </div>
+                <div class="chatrooms-list-actions">
+                  <div class="chatrooms-mode-toggle" role="group" aria-label="Chat Type">
+                    <button type="button" class="chatrooms-mode-btn active" data-mode="personal" aria-pressed="true" ${selectedSessionId ? "" : "disabled"}>Personal</button>
+                    <button type="button" class="chatrooms-mode-btn" data-mode="groups" aria-pressed="false" ${selectedSessionId ? "" : "disabled"}>Groups</button>
+                  </div>
+                  <button class="btn btn-primary btn-sm" id="chatrooms-new-message" type="button" ${selectedSessionId ? "" : "disabled"}>New Message</button>
+                  ${can("manageGroups") ? `<button class="btn btn-outline btn-icon hidden" id="chatrooms-create-group" type="button" title="Create Group" aria-label="Create Group" ${selectedSessionId ? "" : "disabled"}>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m18-13v6m-3-3h6"/><circle cx="9" cy="7" r="4"/></svg>
+                  </button>` : ""}
+                </div>
+              </div>
+              <div class="chatrooms-list" id="chatrooms-sidebar"><div class="chatrooms-empty" role="status">Loading chats…</div></div>
+            </aside>
+            <section class="chatrooms-main" id="chatrooms-main" aria-label="Conversation"></section>
+          </div>
+        </div>`,
       );
 
       const sessionSelect = document.getElementById("chatrooms-session");
       const refreshBtn = document.getElementById("chatrooms-refresh");
       const searchInput = document.getElementById("chatrooms-search");
-      const pollToggleBtn = document.getElementById("chatrooms-polling-toggle");
-      const pollPanelRow = document.getElementById("chatrooms-polling-panel-row");
-      const pollPanel = document.getElementById("chatrooms-polling-panel");
-      const pollApplyBtn = document.getElementById("poll-apply-btn");
-      const pollActiveInput = document.getElementById("poll-active-ms");
-      const pollIdleInput = document.getElementById("poll-idle-ms");
 
       document.getElementById("chatrooms-new-message")?.addEventListener("click", () => {
         this.openNewMessageModal();
@@ -1125,25 +1093,25 @@
       if (!selectedSessionId) {
         UI.setHtml(
           document.getElementById("chatrooms-sidebar"),
-          '<div class="chatrooms-empty">No session available. Please create and connect a session first.</div>',
+          `<div class="chatrooms-empty"><strong>No Connected Sessions</strong><span>Connect a WhatsApp session to see its chats here.</span>${can("viewSessions") ? '<a href="#sessions">Go to Sessions</a>' : ""}</div>`,
         );
         UI.setHtml(
           document.getElementById("chatrooms-main"),
-          '<div class="chatrooms-empty">Select a session to start testing chat rooms.</div>',
+          '<div class="chatrooms-empty">Chats will appear here once a session is connected.</div>',
         );
         return;
       }
 
       document.querySelectorAll(".chatrooms-mode-btn").forEach((btn) => {
         btn.addEventListener("click", async () => {
-          stopAudio();
+          if (selectedMode === btn.dataset.mode) return;
+          this.resetChatList();
           selectedMode = btn.dataset.mode;
-          selectedJid = "";
-          btn.closest(".chatrooms-page")?.classList.remove("is-conversation-open");
-          document.querySelectorAll(".chatrooms-mode-btn").forEach((b) => {
-            b.classList.remove("active");
+          document.querySelectorAll(".chatrooms-mode-btn").forEach((button) => {
+            const active = button === btn;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-pressed", String(active));
           });
-          btn.classList.add("active");
           document
             .getElementById("chatrooms-create-group")
             ?.classList.toggle("hidden", selectedMode !== "groups");
@@ -1153,13 +1121,13 @@
 
       sessionSelect.value = selectedSessionId;
       sessionSelect.addEventListener("change", async (e) => {
-        stopAudio();
+        this.resetChatList();
         selectedSessionId = e.target.value;
-        roomState = {};
+        takeoverMap = {};
+        takeoverJid = "";
+        this.syncTakeoverTicker(false);
         seenHandovers.clear();
         window.App?.setSelectedSessionId?.(selectedSessionId);
-        selectedJid = "";
-        sessionSelect.closest(".chatrooms-page")?.classList.remove("is-conversation-open");
         const currentSession = latestSessions.find(
           (s) => (s.sessionId || s.id) === selectedSessionId,
         );
@@ -1180,28 +1148,8 @@
         }
       });
 
-      pollToggleBtn.addEventListener("click", () => {
-        const isOpen = pollPanelRow && !pollPanelRow.hasAttribute("hidden");
-        if (!isOpen) {
-          pollPanelRow?.removeAttribute("hidden");
-          requestAnimationFrame(() => pollPanel.classList.add("is-open"));
-          pollToggleBtn.classList.add("active");
-          pollActiveInput?.focus();
-          return;
-        }
-        pollPanel.classList.remove("is-open");
-        pollToggleBtn.classList.remove("active");
-        setTimeout(() => {
-          pollPanelRow?.setAttribute("hidden", "hidden");
-        }, 170);
-      });
-
-      pollApplyBtn.addEventListener("click", () => {
-        const next = savePollingConfig(pollActiveInput.value, pollIdleInput.value);
-        pollActiveInput.value = String(next.activeMs);
-        pollIdleInput.value = String(next.idleMs);
-        this.restartPollingSoon();
-        Toast.success("Polling interval updated");
+      document.getElementById("chatrooms-polling-toggle").addEventListener("click", () => {
+        this.showRefreshSettings();
       });
 
       document.getElementById("chatrooms-create-group")?.addEventListener("click", () => {
@@ -1229,18 +1177,15 @@
 
     onWindowFocus: () => {
       isWindowFocused = true;
-      window.ChatRoomsPage?.updatePollingModeBadge();
       window.ChatRoomsPage?.restartPollingSoon();
     },
 
     onWindowBlur: () => {
       isWindowFocused = false;
-      window.ChatRoomsPage?.updatePollingModeBadge();
       window.ChatRoomsPage?.restartPollingSoon();
     },
 
     onVisibilityChange: () => {
-      window.ChatRoomsPage?.updatePollingModeBadge();
       window.ChatRoomsPage?.restartPollingSoon();
     },
 
@@ -1252,36 +1197,40 @@
       return cfg.activeMs;
     },
 
-    updatePollingModeBadge() {
-      const badge = document.getElementById("polling-mode-badge");
-      if (!badge) return;
-      const cfg = loadPollingConfig();
-      // Seconds above 1000 ms ("5 sec", "1.5 sec"), milliseconds below ("500 ms").
-      const interval = (ms) => {
-        const value = Math.max(0, Number(ms) || 0);
-        if (value >= 1000) {
-          const seconds = value / 1000;
-          const text = Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1);
-          return `${text} sec`;
+    showRefreshSettings() {
+      const { activeMs, idleMs } = loadPollingConfig();
+      Modal.show(
+        "Refresh Settings",
+        `<form id="chatrooms-refresh-form">
+          <p class="text-sm text-muted">Choose how often this browser refreshes Chat Rooms.</p>
+          <div class="form-group">
+            <label for="poll-active-ms">Active Tab (ms)</label>
+            <input id="poll-active-ms" type="number" min="1500" max="20000" value="${activeMs}" required />
+          </div>
+          <div class="form-group">
+            <label for="poll-idle-ms">Background Tab (ms)</label>
+            <input id="poll-idle-ms" type="number" min="5000" max="120000" value="${idleMs}" required />
+          </div>
+          <button class="btn btn-primary btn-full" type="submit">Apply</button>
+        </form>`,
+      );
+      document.getElementById("poll-active-ms")?.focus();
+      document.getElementById("chatrooms-refresh-form")?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        try {
+          savePollingConfig(
+            document.getElementById("poll-active-ms").value,
+            document.getElementById("poll-idle-ms").value,
+          );
+        } catch {
+          Toast.error("Could not save refresh settings for this browser");
+          return;
         }
-        return `${Math.round(value)} ms`;
-      };
-
-      if (!isWindowFocused || document.hidden) {
-        badge.className = "badge badge-warning";
-        badge.textContent = `POLL ${interval(cfg.idleMs)}`;
-        badge.title = `Tab in background: polling every ${cfg.idleMs} ms`;
-        badge.setAttribute(
-          "aria-label",
-          `Polling every ${cfg.idleMs} milliseconds while the tab is in background`,
-        );
-        return;
-      }
-
-      badge.className = "badge badge-info";
-      badge.textContent = `POLL ${interval(cfg.activeMs)}`;
-      badge.title = `Tab focused: polling every ${cfg.activeMs} ms`;
-      badge.setAttribute("aria-label", `Polling every ${cfg.activeMs} milliseconds`);
+        Modal.hide();
+        this.restartPollingSoon();
+        Toast.success("Refresh settings updated");
+        document.getElementById("chatrooms-polling-toggle")?.focus();
+      });
     },
 
     restartPollingSoon() {
@@ -1290,7 +1239,6 @@
 
     startPolling(delayMs = 0) {
       this.stopPolling();
-      this.updatePollingModeBadge();
       refreshTimer = setTimeout(async () => {
         try {
           if (!selectedSessionId) return;
@@ -1463,18 +1411,19 @@
     },
 
     async loadGroupInventory(force = false) {
+      const sessionId = selectedSessionId;
       const now = Date.now();
       if (
         !force &&
-        groupInventoryCache.sessionId === selectedSessionId &&
+        groupInventoryCache.sessionId === sessionId &&
         now - groupInventoryCache.at < GROUP_INVENTORY_TTL_MS
       ) {
         return groupInventoryCache.groups;
       }
 
-      const result = await API.get(`/groups/${encodeURIComponent(selectedSessionId)}/list`);
+      const result = await API.get(`/groups/${encodeURIComponent(sessionId)}/list`);
       const groups = result.success ? result.data || [] : [];
-      groupInventoryCache = { sessionId: selectedSessionId, at: now, groups };
+      if (sessionId === selectedSessionId) groupInventoryCache = { sessionId, at: now, groups };
       return groups;
     },
 
@@ -1488,7 +1437,6 @@
       // button agree without a second round trip per row.
       void this.refreshTakeoverState(selectedJid || "");
       const searchInput = document.getElementById("chatrooms-search");
-      const query = (searchInput?.value || "").trim().toLowerCase();
       const isGroupMode = selectedMode === "groups";
 
       const result = await API.get(
@@ -1496,6 +1444,8 @@
       );
       if (!isCurrent()) return;
       if (!result.success) {
+        const loading = document.querySelector('#chatrooms-sidebar [role="status"]');
+        if (loading) loading.textContent = "Could not load chats. Try Refresh Chats.";
         if (showToastOnError) Toast.error(result.message || "Failed to load chats");
         return;
       }
@@ -1556,13 +1506,7 @@
         return bt - at;
       });
 
-      if (selectedJid) {
-        chatCache = chatCache.map((chat) =>
-          chat.id === selectedJid ? { ...chat, unreadCount: 0 } : chat,
-        );
-      }
-
-      await this.renderChatListFromCache(query);
+      await this.renderChatListFromCache((searchInput?.value || "").trim().toLowerCase());
     },
 
     async renderChatListFromCache(query = "") {
@@ -1579,15 +1523,15 @@
         UI.setHtml(
           sidebar,
           query
-            ? '<div class="chatrooms-empty">No chat matched your search.</div>'
+            ? '<div class="chatrooms-empty"><strong>No Matching Chats</strong><span>Try another name or clear the search.</span></div>'
             : selectedMode === "groups"
-              ? '<div class="chatrooms-empty">No groups found for this session.</div>'
-              : '<div class="chatrooms-empty">No 1-on-1 chat found in store yet.</div>',
+              ? '<div class="chatrooms-empty"><strong>No Groups Yet</strong><span>Groups for this WhatsApp session will appear here.</span></div>'
+              : '<div class="chatrooms-empty"><strong>No Chats Yet</strong><span>Use New Message to start a conversation.</span></div>',
         );
-        if (!selectedJid || !compactChat.matches) {
+        if (!selectedJid) {
           UI.setHtml(
             document.getElementById("chatrooms-main"),
-            '<div class="chatrooms-empty">Send or receive at least one message to populate rooms.</div>',
+            '<div class="chatrooms-empty">Select a chat to view messages.</div>',
           );
         }
         return;
@@ -1667,11 +1611,13 @@
 
       // A phone opens the inbox first. List refreshes must not select or mark
       // another room read behind the user's back.
-      if (compactChat.matches) return;
+      if (compactChat.matches || query) return;
       if (!selectedJid || !filtered.some((chat) => chat.id === selectedJid)) {
         selectedJid = filtered[0].id;
         await this.loadConversation(selectedJid);
-        const first = sidebar.querySelector(`[data-jid="${selectedJid}"]`);
+        const first = [...sidebar.querySelectorAll(".chatroom-item")].find(
+          (button) => button.dataset.jid === selectedJid,
+        );
         first?.classList.add("active");
       }
     },
@@ -2345,7 +2291,17 @@
       });
     },
 
-    backToChatList() {
+    resetChatList() {
+      this.backToChatList(false);
+      chatCache = [];
+      roomState = {};
+      UI.setHtml(
+        document.getElementById("chatrooms-sidebar"),
+        '<div class="chatrooms-empty" role="status">Loading chats…</div>',
+      );
+    },
+
+    backToChatList(restoreFocus = true) {
       const jid = selectedJid;
       closeChatMenu();
       stopAudio();
@@ -2358,7 +2314,7 @@
       }
       const activeRow = document.querySelector(".chatroom-item.active");
       activeRow?.classList.remove("active");
-      if (compactChat.matches) {
+      if (restoreFocus && compactChat.matches) {
         const row = [...document.querySelectorAll(".chatroom-item")].find(
           (button) => button.dataset.jid === jid,
         );
@@ -2378,6 +2334,8 @@
 
       const identity = chatIdentity(jid);
       const jidLabel = identity.title;
+      const sessionLabel = document.getElementById("chatrooms-session")?.selectedOptions[0]?.textContent || "Unavailable Session";
+      const context = [sessionLabel, identity.lid ? `LID: ${identity.lid}` : ""].filter(Boolean).join(" · ");
       const isGroupMode = selectedMode === "groups";
       UI.setHtml(
         main,
@@ -2386,19 +2344,18 @@
           <button class="btn btn-outline btn-icon chatroom-back" id="chatroom-back" type="button" aria-label="Back to Chats">
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 6-6 6 6 6"/></svg>
           </button>
-          ${Avatar.markup({ sessionId: selectedSessionId, jid, name: jidLabel, size: "lg" })}
-          <div>
-            <h3>${escapeHtml(jidLabel)}</h3>
-            <p class="text-sm text-muted">${identity.lid ? `LID: ${escapeHtml(identity.lid)} · ` : ""}Session: ${escapeHtml(document.getElementById("chatrooms-session")?.selectedOptions[0]?.textContent || "Unavailable Session")}</p>
+          ${Avatar.markup({ sessionId: selectedSessionId, jid, name: jidLabel })}
+          <div class="chatroom-identity">
+            <h3 title="${escapeHtml(jidLabel)}">${escapeHtml(jidLabel)}</h3>
+            <p class="chatroom-context text-xs text-muted" title="${escapeHtml(context)}">${escapeHtml(context)}</p>
             <p class="chatroom-about is-hidden" id="chatroom-about"></p>
 						<span class="chatroom-read-status is-hidden" id="chatroom-read-status"></span>
-						<span class="chatroom-typing-indicator is-hidden" id="chatroom-typing-indicator"></span>
+            <span class="chatroom-typing-indicator is-hidden" id="chatroom-typing-indicator"></span>
+            <span class="takeover-chip is-hidden" id="chatroom-takeover-chip"></span>
           </div>
           <div class="chatroom-header-actions">
-            <span class="takeover-chip is-hidden" id="chatroom-takeover-chip"></span>
-            <button class="btn btn-takeover btn-sm" id="chatroom-takeover" type="button" title="Take this chat from the AI">Take over</button>
-            ${isGroupMode ? '<button class="btn btn-outline btn-sm" id="chatroom-load-members">Members</button>' : ""}
-            <button class="btn btn-outline btn-sm chat-menu-trigger" id="chatroom-menu" type="button" title="Chat actions">⋯</button>
+            <button class="btn btn-takeover btn-sm" id="chatroom-takeover" type="button" title="Take this chat from the AI">Take Over</button>
+            <button class="btn btn-outline btn-icon chat-menu-trigger" id="chatroom-menu" type="button" title="Chat Actions" aria-label="Chat Actions">⋯</button>
           </div>
         </div>
         <div class="chatroom-messages" id="chatroom-messages"><div class="chatrooms-empty">Loading messages...</div></div>
@@ -2428,12 +2385,6 @@
         openChatMenu(event.currentTarget, jid);
       });
 
-      if (isGroupMode) {
-        document.getElementById("chatroom-load-members").addEventListener("click", async () => {
-          await this.showGroupMembers(jid);
-        });
-      }
-
       const result = await API.get(
         `/sessions/${encodeURIComponent(roomSession)}/chats/${encodeURIComponent(jid)}/messages?limit=80`,
       );
@@ -2447,8 +2398,6 @@
         return;
       }
 
-      await this.markRoomAsRead(jid, false);
-      if (!isCurrentRoom(roomSession, jid)) return;
       this.renderConversationMessages(jid, result.data || []);
 
       document.getElementById("chatroom-send-form").addEventListener("submit", async (e) => {
@@ -2690,7 +2639,9 @@
 
       selectedMode = "personal";
       document.querySelectorAll(".chatrooms-mode-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.mode === "personal");
+        const active = b.dataset.mode === "personal";
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
       });
       document.getElementById("chatrooms-create-group")?.classList.add("hidden");
 
@@ -2702,9 +2653,7 @@
 
       const searchInput = document.getElementById("chatrooms-search");
       await this.renderChatListFromCache((searchInput?.value || "").trim().toLowerCase());
-      const roomSession = selectedSessionId;
       await this.loadConversation(roomJid, true, true);
-      if (isCurrentRoom(roomSession, roomJid)) await this.markRoomAsRead(roomJid, false, true);
     },
 
     async refreshCurrentConversation(showToastOnError = false) {
@@ -2727,6 +2676,7 @@
     },
 
     destroy() {
+      closeChatMenu();
       stopAudio();
       if (activeMediaPreview) {
         activeMediaPreview();

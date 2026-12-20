@@ -12,7 +12,9 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
   loadDashboard(app);
   const url = "https://gateway.example.invalid/dashboard/";
   const title = "Self-Hosted Messaging Gateway";
-  const art = `${url}open-graph.png?v=2`;
+  const previewTitle = "Messaging API Gateway";
+  const previewDescription = "Unofficial integration for WhatsApp. Portable lightweight AI routing and a visual dashboard.";
+  const art = `${url}open-graph.png?v=3`;
   try {
     for (const path of ["/dashboard/", "/dashboard/index.html"]) {
       const response = await app.request(path, {
@@ -22,11 +24,11 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       const html = await response.text();
       expect(html).toContain(`<title>${title}</title>`);
       expect(html).toContain(`id="auth-footer-version">v${version}</span>`);
-      expect(html).toContain(`property="og:title" content="${title}"`);
-      expect(html).toContain(`name="twitter:title" content="${title}"`);
-      expect(html).toContain(
-        'property="og:image:alt" content="Self-hosted messaging gateway with an unofficial integration for WhatsApp, AI routing, and a visual dashboard."',
-      );
+      expect(html).toContain(`property="og:title" content="${previewTitle}"`);
+      expect(html).toContain(`name="twitter:title" content="${previewTitle}"`);
+      expect(html).toContain(`property="og:description" content="${previewDescription}"`);
+      expect(html).toContain(`name="twitter:description" content="${previewDescription}"`);
+      expect(html).toContain(`property="og:image:alt" content="Self-hosted ${previewTitle}. ${previewDescription}"`);
       expect(html).toContain(
         'rel="icon" type="image/png" sizes="512x512" href="/dashboard/favicon.png"',
       );
@@ -42,7 +44,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       expect(html).not.toContain("DASHBOARD_SOCIAL_URLS");
     }
     for (const [asset, width, height] of [
-      ["open-graph.png?v=2", 1200, 630],
+      ["open-graph.png?v=3", 1200, 630],
       ["apple-touch-icon.png?v=3", 180, 180],
       ["favicon.png", 512, 512],
     ] as const) {
@@ -58,7 +60,7 @@ test("dashboard serves crawler-readable metadata and correctly sized icons from 
       const html = await (await app.request("/dashboard/")).text();
       expect(html).not.toContain('property="og:image"');
       expect(html).not.toContain('rel="canonical"');
-      expect(html).toContain(`property="og:title" content="${title}"`);
+      expect(html).toContain(`property="og:title" content="${previewTitle}"`);
     }
   } finally {
     Object.assign(config.dashboard, previous);
