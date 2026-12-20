@@ -184,7 +184,11 @@
             Secrets inside the archive are plaintext, so treat it like an .env file.
           </p>
           <div class="migration-inline">
-            <label class="checkbox-label"><input type="checkbox" id="migration-include-media" /> Include media files</label>
+            <label class="toggle-row">
+              <input type="checkbox" id="migration-include-media" class="toggle-input" role="switch" />
+              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+              <span class="toggle-copy"><strong>Include Media Files</strong></span>
+            </label>
           </div>
           <div class="flex gap-2 u-flex-wrap u-mt-05">
             <button class="btn btn-outline" id="btn-backup-export" type="button">Download Backup</button>

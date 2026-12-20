@@ -42,7 +42,11 @@
           </div>
         </div>
         <div class="form-group">
-          <label class="checkbox-label"><input type="checkbox" id="msg-is-group" /> Send to Group (Use Group JID)</label>
+          <label class="toggle-row">
+            <input type="checkbox" id="msg-is-group" class="toggle-input" role="switch" />
+            <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+            <span class="toggle-copy"><strong>Send to Group (Use Group JID)</strong></span>
+          </label>
         </div>
         <div class="form-group">
           <label for="msg-type">Message Type</label>

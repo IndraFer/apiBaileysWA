@@ -171,7 +171,11 @@
             <input type="url" id="session-webhook" placeholder="https://your-server.com/webhook" />
           </div>
           <div class="form-group">
-            <label class="checkbox-label"><input type="checkbox" id="session-pairing" /> Use Pairing Code (instead of QR)</label>
+            <label class="toggle-row">
+              <input type="checkbox" id="session-pairing" class="toggle-input" role="switch" />
+              <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+              <span class="toggle-copy"><strong>Use Pairing Code (Instead of QR)</strong></span>
+            </label>
           </div>
           <div class="form-group hidden" id="pairing-phone-group">
             <label for="session-phone">Phone Number</label>

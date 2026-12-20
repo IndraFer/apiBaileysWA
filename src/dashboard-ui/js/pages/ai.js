@@ -326,15 +326,20 @@
                 <input id="ai-human-idle" class="input" type="number" min="1" max="1440" />
               </div>
               <div class="form-group">
-                <label for="ai-handover-resume">Handover Auto-Resume</label>
-                <select id="ai-handover-resume" class="input">
+                <div class="handover-help-label">
+                  <label for="ai-handover-resume">Handover Auto-Resume</label>
+                  <button type="button" class="handover-help-trigger" popovertarget="ai-handover-resume-help" aria-label="Handover Auto-Resume Help"><span aria-hidden="true">i</span></button>
+                </div>
+                <div id="ai-handover-resume-help" class="handover-help" popover>
+                  Auto-resume requires a staff reply. If the customer does not follow up, AI resumes after the selected time. An unanswered follow-up becomes overdue after half the selected time, then waits another full interval before AI resumes.
+                </div>
+                <select id="ai-handover-resume" class="input" aria-describedby="ai-handover-resume-help">
                   <option value="0">Off</option>
                   <option value="3">3 Hours</option>
                   <option value="6">6 Hours</option>
                   <option value="12">12 Hours</option>
                   <option value="24">24 Hours</option>
                 </select>
-                <small class="text-muted">Requires a staff reply. Overdue starts after half the selected time. An unanswered follow-up then waits the full time before AI resumes.</small>
               </div>
             </div>
           </div>
