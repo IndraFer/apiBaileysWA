@@ -36,6 +36,8 @@ function generateJobId(): string {
   return `bc_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 }
 
+export class BroadcastLimitError extends Error {}
+
 /**
  * Create and start a broadcast job.
  */
@@ -46,13 +48,13 @@ export async function createBroadcastJob(
   // Enforce max per-job limit. Without Redis the job lives in process memory, so
   // a long run is also a long window where a restart loses the remainder.
   if (messages.length > 1000) {
-    throw new Error("Maximum 1000 messages per broadcast job");
+    throw new BroadcastLimitError("Maximum 1000 messages per broadcast job");
   }
   const cap = config.broadcast.maxRecipientsNoRedis;
   if (!isRedisAvailable() && messages.length > cap) {
     // Operator-facing wording: the count, the limit, the action. Why the limit
     // exists (in-memory queue, Redis) belongs in the admin docs, not here.
-    throw new Error(
+    throw new BroadcastLimitError(
       `This broadcast has ${messages.length} recipients. Split it into batches of ${cap} or fewer.`,
     );
   }

@@ -1180,7 +1180,12 @@ logs out WhatsApp sessions or revokes REST keys.
 ### Features
 
 - **Sessions**: Add WhatsApp accounts (QR/Pairing Code), Delete accounts safely (auto-cleans media/logs).
-- **Messaging**: Test sending texts, images, and bulk broadcasts interactively.
+- **Messaging**: Use **Single Message** for text, image, document, or location.
+  Administrators and managers can use **Bulk Send** for text broadcasts: paste
+  one `phone,message` row per message, correct any flagged rows, and review the
+  sender and preview before queuing. The first comma separates the number from
+  the message; later commas stay in the message. Repeated numbers are shown in
+  the review and send once per row. The same broadcast limits and delays apply.
 - **Webhooks**: Configure webhook URLs, rotate secrets, and watch the delivery
   log and dead-letter queue per session.
 - **AI & Routing**: Per-number auto-response — static auto-reply policy

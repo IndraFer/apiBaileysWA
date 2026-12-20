@@ -62,7 +62,8 @@ import {
 } from "@/lib/secretBox";
 import { isValidSessionId } from "@/lib/sessionId";
 import { activeWebhookSecrets } from "@/lib/webhookSecrets";
-import { outboundMessageSchema } from "@/schemas/chat";
+import { bulkRateLimit } from "@/middleware/rateLimit";
+import { dashboardBulkSchema, outboundMessageSchema } from "@/schemas/chat";
 import { aiConfigPatchSchema, createSessionSchema } from "@/schemas/session";
 import {
   isApprovedAgentUrl,
@@ -87,7 +88,7 @@ import {
   resolveAutoReplyConfig,
 } from "@/services/autoReply";
 import { getAvatar } from "@/services/avatarCache";
-import { listBroadcastJobs } from "@/services/broadcastQueue";
+import { BroadcastLimitError, createBroadcastJob, listBroadcastJobs } from "@/services/broadcastQueue";
 import {
   type ChatHandover,
   chatHandoverStatus,
@@ -109,6 +110,7 @@ import {
   replayDeadLetter,
 } from "@/services/webhookDeadLetter";
 import { addWebhookLog, clearWebhookLogs, getWebhookLogs } from "@/services/webhookLog";
+import { errorToString } from "@/utils/validation";
 
 const dashboardApi = new Hono();
 
@@ -128,6 +130,7 @@ type DashboardCapability =
   | "manageData"
   | "viewChats"
   | "sendOutbound"
+  | "sendBulk"
   | "replyIncoming"
   | "manageGroups"
   | "manageEvents";
@@ -149,6 +152,7 @@ const ROLE_CAPABILITIES: Record<DashboardRole, Set<DashboardCapability>> = {
     "manageGroups",
     "viewGroups",
     "viewMemory",
+    "sendBulk",
     "manageData",
     "manageEvents",
   ]),
@@ -168,6 +172,7 @@ const ROLE_CAPABILITIES: Record<DashboardRole, Set<DashboardCapability>> = {
     "manageGroups",
     "viewGroups",
     "viewMemory",
+    "sendBulk",
   ]),
   assistant: new Set([
     "viewSessions",
@@ -1711,6 +1716,31 @@ dashboardApi.post("/sessions/:sessionId/send", async (c) => {
     return error(c, (err as Error).message, 500);
   }
 });
+
+/** Queue reviewed dashboard text sends through the same broadcast service as REST. */
+dashboardApi.post(
+  "/sessions/:sessionId/send-bulk",
+  (c, next) =>
+    requireCapability(c, "sendBulk") ?? requireSessionAccess(c, c.req.param("sessionId") ?? "") ?? next(),
+  bulkRateLimit,
+  async (c) => {
+    const sessionId = c.req.param("sessionId") ?? "";
+    const parsed = dashboardBulkSchema.safeParse(await readJsonObject(c.req));
+    if (!parsed.success) return error(c, parsed.error.issues[0].message, 400);
+    if (!connectionManager.getSessionStatus(sessionId).connected) {
+      return error(c, "Reconnect the sender session before sending a broadcast", 409, "SESSION_NOT_CONNECTED");
+    }
+
+    try {
+      const job = await createBroadcastJob(sessionId, parsed.data.messages);
+      return c.json({ success: true, data: { jobId: job.id, total: job.total, status: job.status } });
+    } catch (err) {
+      if (err instanceof BroadcastLimitError) return error(c, err.message, 400);
+      logger.error("[Dashboard] Failed to queue broadcast for %s: %s", sessionId, errorToString(err));
+      return error(c, "Could not queue the broadcast", 500);
+    }
+  },
+);
 
 /**
  * GET /dashboard/api/sessions/:sessionId/chats

@@ -66,6 +66,17 @@ export const sendBulkSchema = z.object({
     .max(1000, "Maximum 1000 messages per broadcast"),
 });
 
+// The dashboard reviews text to international phone numbers, not arbitrary SDK payloads.
+export const dashboardBulkSchema = z.strictObject({
+  messages: z
+    .array(z.strictObject({
+      receiver: z.string().regex(/^[1-9]\d{6,14}$/, "Use an international phone number with its country code"),
+      message: z.strictObject({ text: z.string().trim().min(1).max(2000) }),
+    }))
+    .min(1, "At least one message is required")
+    .max(1000, "Maximum 1000 messages per broadcast"),
+});
+
 export const forwardMessageSchema = z.object({
   receiver: z.string().min(1, "Receiver is required"),
   isGroup: z.boolean().optional().default(false),
