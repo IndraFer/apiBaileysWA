@@ -274,9 +274,11 @@ export class BaileysConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _nextRetryAt: number | null = null;
   private closing: Promise<void> | null = null;
-  private clearOnlinePresenceTimeout: ReturnType<typeof setTimeout> | null = null;
-  /** Goes offline entirely after a quiet period, like closing the app. */
-  private presenceIdleTimeout: ReturnType<typeof setTimeout> | null = null;
+  private presenceOfflineTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceOnline = false;
+  private presenceOfflineDue = false;
+  private presenceActivity = 0;
+  private readonly typingLeases = new Map<string, ReturnType<typeof setTimeout>>();
   /** Last time a "composing" presence was sent per chat (for presence dedupe). */
   private lastComposingAt = new Map<string, number>();
   /**
@@ -785,6 +787,8 @@ export class BaileysConnection {
       this._pairingCode = null;
       this.failure = null;
       this.reconnectCount = 0;
+      // Baileys announces availability on open, outside sendPresenceUpdate().
+      if (this.socket) this.armPresenceOffline(this.socket);
       this.publishConnectionHealth("open");
       recordReconnect(this.sessionId);
       logger.info("[%s] Connected successfully", this.sessionId);
@@ -795,6 +799,7 @@ export class BaileysConnection {
     }
 
     if (connection === "close") {
+      this.resetPresence();
       this._isConnected = false;
       this._qrCode = null;
       this.lidResolved.clear();
@@ -1598,7 +1603,7 @@ export class BaileysConnection {
       if (!isCurrent()) return false;
       await this.safeSocket().presenceSubscribe(jid);
       if (!isCurrent()) return false;
-      await this.sendPresenceUpdate("composing", jid);
+      await this.sendPresenceUpdate("composing", jid, { internalTyping: true });
       return true;
     } catch (error) {
       logger.debug("[%s] AI typing signal skipped: %s", this.sessionId, errorToString(error));
@@ -2300,7 +2305,7 @@ export class BaileysConnection {
           }
           // Subscribe to presence & send "composing" indicator
           await this.safeSocket().presenceSubscribe(receiver);
-          await this.sendPresenceUpdate("composing", receiver);
+          await this.sendPresenceUpdate("composing", receiver, { internalTyping: true });
 
           logger.debug("[%s] Simulating typing for %dms to %s", this.sessionId, delayMs, receiver);
           await delay(delayMs);
@@ -2383,56 +2388,91 @@ export class BaileysConnection {
     return this.safeSocket().sendMessage(receiver, message);
   }
 
-  async sendPresenceUpdate(type: WAPresence, toJid?: string) {
-    if (!this.safeSocket().authState.creds.me) return;
-
-    await this.safeSocket().sendPresenceUpdate(type, toJid);
-
-    // Auto-clear online presence
-    if (this.clearOnlinePresenceTimeout && ["unavailable", "available"].includes(type)) {
-      clearTimeout(this.clearOnlinePresenceTimeout);
-      this.clearOnlinePresenceTimeout = null;
-    }
+  async sendPresenceUpdate(type: WAPresence, toJid?: string, options?: { internalTyping?: boolean }) {
+    const socket = this.safeSocket();
+    if (!socket.authState.creds.me) return;
     if (type === "available") {
-      const hz = config.humanize;
-      // A fixed 60s clear is a pattern; humans close a chat after varying gaps.
-      const offlineIn = distributedDelay(
-        hz.delayDistribution,
-        hz.presenceOfflineMinMs,
-        hz.presenceOfflineMaxMs,
-      );
-      this.clearOnlinePresenceTimeout = setTimeout(() => {
-        this.socket?.sendPresenceUpdate("unavailable", toJid).catch(() => {});
-      }, offlineIn);
-      this.schedulePresenceIdle();
+      this.presenceActivity++;
+      this.armPresenceOffline(socket);
+      await socket.sendPresenceUpdate("available");
+      return;
     }
+    if (type === "unavailable") {
+      const activity = ++this.presenceActivity;
+      const activeRooms = [...this.typingLeases.keys()];
+      this.resetPresence();
+      await Promise.allSettled(activeRooms.map((jid) => socket.sendPresenceUpdate("paused", jid)));
+      if (this.socket === socket && this.presenceActivity === activity) await socket.sendPresenceUpdate("unavailable");
+      return;
+    }
+    if (!toJid) throw new Error("A chat JID is required for chat presence");
+    const jid = jidNormalizedUser(toJid);
+    if (!jid) throw new Error("Invalid chat JID for presence");
+    if (type === "paused") {
+      const lease = this.typingLeases.get(jid);
+      await socket.sendPresenceUpdate("paused", jid);
+      if (lease && this.socket === socket) await this.finishTypingLease(socket, jid, lease);
+      return;
+    }
+    this.presenceActivity++;
+    if (!this.trackTyping(socket, jid, options?.internalTyping ? 90_000 : 12_000)) return;
+    if (this.presenceOnline) this.armPresenceOffline(socket);
+    await socket.sendPresenceUpdate(type, jid);
   }
 
-  /**
-   * After a quiet period the account stops appearing online at all. Without
-   * this, every chat we ever replied to keeps a recent "available" and the
-   * account looks permanently online.
-   */
-  private schedulePresenceIdle(): void {
-    if (this.presenceIdleTimeout) {
-      clearTimeout(this.presenceIdleTimeout);
-      this.presenceIdleTimeout = null;
-    }
-    const hz = config.humanize;
-    if (hz.presenceIdleMaxMs <= 0) return;
+  private trackTyping(socket: ReturnType<typeof makeWASocket>, jid: string, durationMs: number): boolean {
+    const previous = this.typingLeases.get(jid);
+    // Do not start a new indicator if it cannot be tracked or cleared.
+    if (!previous && this.typingLeases.size >= 256) return false;
+    if (previous) clearTimeout(previous);
+    const lease = setTimeout(async () => {
+      if (this.socket !== socket || this.typingLeases.get(jid) !== lease) return;
+      await socket.sendPresenceUpdate("paused", jid).catch(() => {});
+      await this.finishTypingLease(socket, jid, lease);
+    }, durationMs);
+    lease.unref();
+    this.typingLeases.set(jid, lease);
+    return true;
+  }
 
-    const idleMs = distributedDelay(
-      hz.delayDistribution,
-      hz.presenceIdleMinMs,
-      hz.presenceIdleMaxMs,
-    );
-    this.presenceIdleTimeout = setTimeout(() => {
-      this.presenceIdleTimeout = null;
-      if (!this.socket) return;
-      // Any later send reschedules this, so a late message still shows online.
-      this.socket.sendPresenceUpdate("unavailable").catch(() => {});
-      logger.debug("[%s] Presence idle %dms reached — going offline", this.sessionId, idleMs);
-    }, idleMs);
+  private async finishTypingLease(socket: ReturnType<typeof makeWASocket>, jid: string, lease: ReturnType<typeof setTimeout>) {
+    if (this.socket !== socket || this.typingLeases.get(jid) !== lease) return;
+    clearTimeout(lease);
+    this.typingLeases.delete(jid);
+    await this.goOfflineIfIdle(socket);
+  }
+
+  private armPresenceOffline(socket: ReturnType<typeof makeWASocket>) {
+    if (this.presenceOfflineTimer) clearTimeout(this.presenceOfflineTimer);
+    this.presenceOnline = true;
+    this.presenceOfflineDue = false;
+    const hz = config.humanize;
+    const offlineIn = distributedDelay(hz.delayDistribution, hz.presenceOfflineMinMs, hz.presenceOfflineMaxMs);
+    const idleIn = hz.presenceIdleMaxMs > 0
+      ? distributedDelay(hz.delayDistribution, hz.presenceIdleMinMs, hz.presenceIdleMaxMs)
+      : Infinity;
+    this.presenceOfflineTimer = setTimeout(() => {
+      this.presenceOfflineTimer = null;
+      this.presenceOfflineDue = true;
+      void this.goOfflineIfIdle(socket);
+    }, Math.min(offlineIn, idleIn));
+    this.presenceOfflineTimer.unref();
+  }
+
+  private async goOfflineIfIdle(socket: ReturnType<typeof makeWASocket>) {
+    if (this.socket !== socket || !this.presenceOfflineDue || this.typingLeases.size) return;
+    this.presenceOnline = false;
+    this.presenceOfflineDue = false;
+    if (socket.authState.creds.me) await socket.sendPresenceUpdate("unavailable").catch(() => {});
+  }
+
+  private resetPresence() {
+    if (this.presenceOfflineTimer) clearTimeout(this.presenceOfflineTimer);
+    this.presenceOfflineTimer = null;
+    this.presenceOnline = false;
+    this.presenceOfflineDue = false;
+    for (const lease of this.typingLeases.values()) clearTimeout(lease);
+    this.typingLeases.clear();
   }
 
   async readMessages(keys: proto.IMessageKey[]) {
@@ -2653,6 +2693,7 @@ export class BaileysConnection {
     this._nextRetryAt = null;
     this._qrCode = null;
     this._pairingCode = null;
+    this.resetPresence();
     const socket = this.socket;
     this.socket = null;
     this._isConnected = false;
@@ -2662,14 +2703,6 @@ export class BaileysConnection {
     await socket?.destroy();
     // Disposing transport never removes persisted credentials. Drain writes before auth can be replaced.
     await Promise.allSettled(this.authWrites);
-    if (this.clearOnlinePresenceTimeout) {
-      clearTimeout(this.clearOnlinePresenceTimeout);
-      this.clearOnlinePresenceTimeout = null;
-    }
-    if (this.presenceIdleTimeout) {
-      clearTimeout(this.presenceIdleTimeout);
-      this.presenceIdleTimeout = null;
-    }
     await this.store.destroy();
     this.aiRouter.dispose();
     for (const stop of this.activeAiTurns.values()) stop();

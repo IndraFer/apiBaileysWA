@@ -359,7 +359,7 @@ test.each(["deliver", "cancel"])("internal AI signals typing only after batch id
     jest.advanceTimersByTime(1);
     await started.promise;
     await Promise.resolve();
-    expect(presence.mock.calls).toEqual([["available", phone], ["composing", phone]]);
+    expect(presence.mock.calls).toEqual([["available", phone], ["composing", phone, { internalTyping: true }]]);
     expect(f.sent).toEqual([]);
     if (outcome === "cancel") {
       f.session.pauseForHumanActivity(phone);
@@ -371,7 +371,7 @@ test.each(["deliver", "cancel"])("internal AI signals typing only after batch id
   }
   const burst: Parameters<BaileysConnection["sendPresenceUpdate"]>[] = [
     ["available", phone],
-    ["composing", phone],
+    ["composing", phone, { internalTyping: true }],
     ["paused", phone],
   ];
   if (outcome === "deliver") {

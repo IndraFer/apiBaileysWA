@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import * as Baileys from "@whiskeysockets/baileys";
 import * as authState from "@/baileys/authState";
 import { BaileysConnection } from "@/baileys/connection";
+import connectionManager from "@/baileys/connectionManager";
+import chatRoutes from "@/routes/chat";
+import { createApiKey } from "@/services/apiKeys";
 import config from "@/config";
 import logger from "@/lib/logger";
 
@@ -89,6 +92,8 @@ function fakeSocket(settings: Parameters<typeof Baileys.default>[0], emitQr: boo
     settings,
     ev,
     connect,
+    authState: settings.auth!,
+    sendPresenceUpdate: jest.fn(async (_type: Baileys.WAPresence, _jid?: string) => {}),
     waitForConnectionUpdate: Baileys.bindWaitForConnectionUpdate(ev),
     requestPairingCode: async () => "ABCD1234",
     signalRepository: {
@@ -197,6 +202,69 @@ async function advance(ms: number) {
   // Let the async auth and on-disk store checks complete using real I/O.
   for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => nativeSetImmediate(resolve));
 }
+
+test("an open socket pauses stale browser typing before going offline without disconnecting", async () => {
+  jest.useFakeTimers();
+  cleanups.push(() => { jest.useRealTimers(); });
+  const { connection, sockets } = fixture(true);
+  const saved = { ...config.humanize };
+  Object.assign(config.humanize, { presenceOfflineMinMs: 1_000, presenceOfflineMaxMs: 1_000 });
+  cleanups.push(() => { Object.assign(config.humanize, saved); });
+  await connection.connect();
+  const socket = sockets[0];
+  socket.authState.creds.me = { id: "628111111111@s.whatsapp.net" };
+  socket.ev.emit("connection.update", { connection: "open" });
+  const browser = "628222222222@s.whatsapp.net";
+  const otherRoom = "628333333333@s.whatsapp.net";
+  const lookup = spyOn(connectionManager, "getSession").mockReturnValue(connection);
+  const exists = spyOn(connectionManager, "hasSession").mockReturnValue(true);
+  cleanups.push(() => { lookup.mockRestore(); exists.mockRestore(); });
+  const { token } = await createApiKey({ session: connection.sessionId, label: "presence fixture" });
+  const presence = (type: string, jid: string) => chatRoutes.request(`/${connection.sessionId}/presence`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-api-key": token },
+    body: JSON.stringify({ type, jid }),
+  });
+  expect((await presence("composing", browser)).status).toBe(200);
+  await advance(500);
+  expect((await presence("recording", otherRoom)).status).toBe(200);
+  await advance(11_500);
+  expect(socket.sendPresenceUpdate.mock.calls).toEqual([["composing", browser], ["recording", otherRoom], ["paused", browser]]);
+  expect((await presence("paused", otherRoom)).status).toBe(200);
+  expect(socket.sendPresenceUpdate.mock.calls.slice(-2)).toEqual([["paused", otherRoom], ["unavailable"]]);
+  expect(connection.isConnected).toBe(true);
+  expect(socket.destroy).not.toHaveBeenCalled();
+});
+
+test("typing renewals extend the lease, and reconnect starts a fresh idle timer", async () => {
+  jest.useFakeTimers();
+  cleanups.push(() => { jest.useRealTimers(); });
+  const { connection, sockets } = fixture(true);
+  const saved = { ...config.humanize };
+  Object.assign(config.humanize, { presenceOfflineMinMs: 15_000, presenceOfflineMaxMs: 15_000 });
+  cleanups.push(() => { Object.assign(config.humanize, saved); });
+  await connection.connect();
+  const first = sockets[0];
+  first.authState.creds.me = { id: "628111111111@s.whatsapp.net" };
+  first.ev.emit("connection.update", { connection: "open" });
+  const jid = "628222222222@s.whatsapp.net";
+  await connection.sendPresenceUpdate("composing", jid);
+  await advance(8_000);
+  await connection.sendPresenceUpdate("composing", jid);
+  await advance(4_000);
+  expect(first.sendPresenceUpdate.mock.calls).toEqual([["composing", jid], ["composing", jid]]);
+  first.fail(Baileys.DisconnectReason.connectionLost);
+  await advance(0);
+  await advance(1);
+  const second = sockets[1];
+  second.ev.emit("connection.update", { connection: "open" });
+  await advance(14_999);
+  expect(second.sendPresenceUpdate).not.toHaveBeenCalled();
+  await advance(1);
+  expect(second.sendPresenceUpdate.mock.calls).toEqual([["unavailable"]]);
+  expect(first.sendPresenceUpdate).toHaveBeenCalledTimes(2);
+  expect(connection.isConnected).toBe(true);
+});
 
 test.each([true, false])(
   "paired socket uses sequential 30/60/90-minute retry gaps (autoConnect=%s)",

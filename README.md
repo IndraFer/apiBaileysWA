@@ -2063,13 +2063,27 @@ baileys-wa-api/
 | `HUMANIZE_TYPING_CPS_MIN` / `_MAX_MS` | `3` / `5` | Proportional typing speed in characters per second, random per message |
 | `HUMANIZE_TYPING_CAP_MIN_MS` / `_MAX_MS` | `5000` / `15000` | Random ceiling for proportional typing; a fixed cap would end every long reply on the same duration. The older `HUMANIZE_TYPING_MAX_MS` still overrides `_CAP_MAX_MS` while set — remove it when migrating |
 | `HUMANIZE_PRESENCE_START_MIN_MS` / `_MAX_MS` | `300` / `900` | Random gap between "available" and "composing" (ms) |
-| `HUMANIZE_PRESENCE_OFFLINE_MIN_MS` / `_MAX_MS` | `30000` / `90000` | Random delay before clearing "online" for a chat (ms) |
-| `HUMANIZE_PRESENCE_IDLE_MIN_MS` / `_MAX_MS` | `300000` / `900000` | Quiet period after which the account goes offline entirely (ms). Set **both** to `0` to disable |
+| `HUMANIZE_PRESENCE_OFFLINE_MIN_MS` / `_MAX_MS` | `30000` / `90000` | Random idle delay before sending session-wide `unavailable` (ms) |
+| `HUMANIZE_PRESENCE_IDLE_MIN_MS` / `_MAX_MS` | `300000` / `900000` | Optional second idle window (ms). The earlier deadline applies. Set **both** to `0` to disable this window only. |
 | `HUMANIZE_TYPING_PROPORTIONAL`            | `true`                           | Typing ("composing") duration scales with reply length and a random speed. Set `false` for the legacy fixed random delay (`SIMULATE_TYPING_DELAY_*`) |
 | `HUMANIZE_PRESENCE_DEDUPE_MS`             | `0`                              | Min gap between repeated composing/paused to the same chat (ms); `0` = always send (legacy) |
 | `HUMANIZE_GLOBAL_PACING_MIN_MS`           | `0`                              | Min random gap between ANY outbound actions within a session (ms); `0` = off (legacy) |
 | `HUMANIZE_GLOBAL_PACING_MAX_MS`           | `0`                              | Max random gap between ANY outbound actions within a session (ms); `0` = off (legacy) |
 | `HUMANIZE_DELAY_DISTRIBUTION`             | `uniform`                        | Delay pattern for humanize read/think gaps: `uniform` (random min–max, legacy) or `human` (short gaps + occasional longer pauses) |
+
+### Typing and Online Presence
+
+For the built-in dashboard and `POST /chats/:sessionId/presence`, `composing`
+(or `recording`) lasts up to 12 seconds from the latest update for that chat.
+While the user is still typing, refresh it every 5–9 seconds. Send `paused`
+when the user stops or leaves the page. If that request never reaches the
+gateway, it attempts to send `paused` when the timer expires. Presence belongs
+to the WhatsApp session and chat, not to an individual browser tab.
+
+The gateway schedules an idle check on connection and while it advertises
+`available`. An automatic `unavailable` waits for active chat indicators to
+clear; it does not disconnect WhatsApp. The built-in dashboard sends only a
+best-effort `paused` when its tab is hidden or closed.
 
 ### Login, limits and send guards
 

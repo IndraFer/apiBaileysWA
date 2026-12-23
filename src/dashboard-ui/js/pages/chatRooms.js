@@ -899,7 +899,11 @@
           OUTGOING_PRESENCE_THROTTLE_MIN_MS,
           OUTGOING_PRESENCE_THROTTLE_MAX_MS,
         );
-        await API.post(`/sessions/${encodeURIComponent(sessionId)}/chats/presence`, { type, jid });
+        await API.request(`/sessions/${encodeURIComponent(sessionId)}/chats/presence`, {
+          method: "POST",
+          body: JSON.stringify({ type, jid }),
+          keepalive: type === "paused",
+        });
         outgoingPresenceState.set(targetKey, {
           type,
           at: now,
@@ -931,7 +935,7 @@
     },
 
     scheduleOutgoingTypingPresence(jid) {
-      if (!selectedSessionId || !jid || isSending) return;
+      if (!selectedSessionId || !jid || isSending || document.hidden) return;
 
       const sameTarget =
         outgoingTypingActive &&
@@ -1174,10 +1178,12 @@
       window.removeEventListener("focus", this.onWindowFocus);
       window.removeEventListener("blur", this.onWindowBlur);
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      window.removeEventListener("pagehide", this.onPageHide);
 
       window.addEventListener("focus", this.onWindowFocus);
       window.addEventListener("blur", this.onWindowBlur);
       document.addEventListener("visibilitychange", this.onVisibilityChange);
+      window.addEventListener("pagehide", this.onPageHide);
     },
 
     onWindowFocus: () => {
@@ -1191,7 +1197,12 @@
     },
 
     onVisibilityChange: () => {
+      if (document.hidden) window.ChatRoomsPage?.onPageHide();
       window.ChatRoomsPage?.restartPollingSoon();
+    },
+
+    onPageHide: () => {
+      void window.ChatRoomsPage?.pauseOutgoingTypingPresence();
     },
 
     getPollingIntervalMs() {
@@ -2701,6 +2712,7 @@
       window.removeEventListener("focus", this.onWindowFocus);
       window.removeEventListener("blur", this.onWindowBlur);
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      window.removeEventListener("pagehide", this.onPageHide);
       selectedJid = "";
       selectedSessionId = "";
       roomState = {};
