@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-23
+
+### Fixed
+
+- clear stale typing and go offline after idle
+
 ## [4.2.0] - 2026-12-23
 
 ### Added
