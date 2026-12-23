@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-23
+
+### Added
+
+- add scoped recovery, retry status, and connection webhooks
+
+### Changed
+
+- upgrade Baileys to 7.3.0
+
 ## [4.1.5] - 2026-12-21
 
 ### Changed
