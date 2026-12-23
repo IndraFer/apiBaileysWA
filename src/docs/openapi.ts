@@ -261,7 +261,7 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
           tags: ["Sessions"],
           summary: "Check a session's WhatsApp connection",
           description:
-            "Uses the same scoped REST API key as sends. Returns only connected and nextRetryAt (Unix milliseconds, or null) in data. Does not return session identity, account details, or a QR code.",
+            "Uses the same scoped REST API key as sends. Data includes connected, state, reason, nextRetryAt (Unix milliseconds or null), and pairingMethod (qr, code, or null). States: connected, connecting, retry_scheduled, disconnected, pair_required, pairing. No account or challenge data. An offline session returns 503 with status data; an unavailable status can return data: null.",
           security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
           parameters: [
             { name: "sessionId", in: "path", required: true, schema: { type: "string" } },
@@ -271,6 +271,68 @@ export function generateOpenApiSpec(pkg: Record<string, unknown>, port: number) 
             401: { description: "API credential is missing or invalid" },
             404: { description: "Session does not exist or is out of scope; data is null" },
             503: { description: "Session is offline or its status is unavailable" },
+          },
+        },
+      },
+      "/sessions/{sessionId}/reconnect": {
+        post: {
+          tags: ["Sessions"],
+          summary: "Reconnect with saved WhatsApp credentials",
+          description: "Requires a recovery-enabled Session Key for this exact session. Does not reset auth or interrupt a scheduled retry. Data uses the session status fields. A 200 response is not proof of login: inspect state and poll status. Offer Pair Again for pair_required, not for a transient connection failure.",
+          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          parameters: [{ name: "sessionId", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            200: { description: "Current recovery state; not necessarily connected" },
+            401: { description: "Missing or invalid credential" },
+            403: { description: "A recovery-enabled key for this session is required" },
+            404: { description: "Saved session not found" },
+            409: { description: "Session is busy, capacity is reached, or its prior account cannot be verified" },
+            429: { description: "Recovery rate limit; honor Retry-After" },
+            503: { description: "Storage or startup unavailable; check status before retrying" },
+          },
+        },
+      },
+      "/sessions/{sessionId}/pair": {
+        post: {
+          tags: ["Sessions"],
+          summary: "Start confirmed pairing for the same WhatsApp account",
+          description: "Requires a recovery-enabled Session Key and explicit operator confirmation. Replaces WhatsApp auth only. Choose QR or a pairing code sent to the previously verified account. Do not supply a phone number or use this as an automatic fallback. Read the challenge at GET /sessions/{sessionId}/pair.",
+          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          parameters: [{ name: "sessionId", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: {
+              type: "object",
+              required: ["confirm"],
+              additionalProperties: false,
+              properties: {
+                confirm: { type: "boolean", const: true },
+                method: { type: "string", enum: ["qr", "code"], default: "qr" },
+              },
+            } } },
+          },
+          responses: {
+            200: { description: "Current recovery state; challenge generation is asynchronous" },
+            400: { description: "Confirmation or method is invalid, or an unsupported field was supplied" },
+            401: { description: "Missing or invalid credential" },
+            403: { description: "A recovery-enabled key for this session is required" },
+            404: { description: "Saved session not found" },
+            409: { description: "Session is connected, retrying, busy, at capacity, or its prior account cannot be verified" },
+            429: { description: "Recovery rate limit; honor Retry-After" },
+            503: { description: "Storage or startup unavailable; check status before retrying" },
+          },
+        },
+        get: {
+          tags: ["Sessions"],
+          summary: "Read the current private recovery challenge",
+          description: "Requires a recovery-enabled Session Key for this exact session. Returns pairingMethod and either qrCode (data URL) or pairingCode. The challenge is null until available. Do not log or cache this response.",
+          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          parameters: [{ name: "sessionId", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            200: { description: "Current challenge for the pending pairing attempt" },
+            401: { description: "Missing or invalid credential" },
+            403: { description: "A recovery-enabled key for this session is required" },
+            409: { description: "No recovery pairing is pending; check session status" },
           },
         },
       },

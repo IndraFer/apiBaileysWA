@@ -254,7 +254,22 @@ export interface AiAgentConfig {
   otpFilter?: OtpFilterConfig;
 }
 
+export type RecoveryPairingMethod = "qr" | "code";
+
+export interface SessionHealth {
+  connected: boolean;
+  state: "connected" | "connecting" | "retry_scheduled" | "disconnected" | "pair_required" | "pairing";
+  reason: "logged_out" | "connection_replaced" | "forbidden" | "incompatible_device" | "connection_lost" |
+    "restart_required" | "reconnect_failed" | "pairing_interrupted" | "pairing_code_failed" | "account_mismatch" | "auth_missing" | null;
+  nextRetryAt: number | null;
+  pairingMethod: RecoveryPairingMethod | null;
+}
+
 export interface SessionOptions {
+  /** In-memory challenge mode. Do not persist or restore it. */
+  recoveryPairingMethod?: RecoveryPairingMethod;
+  /** Verified WhatsApp phone number pinned when rotating auth for recovery. */
+  recoveryAccount?: string;
   /** Dashboard user that created this session. */
   ownerId?: string;
   /** Dashboard label only; never used to route requests. */
@@ -304,6 +319,8 @@ export interface SessionOptions {
 }
 
 export interface SessionMetadata {
+  /** Verified WhatsApp phone number pinned when rotating auth for recovery. */
+  recoveryAccount?: string;
   /** Dashboard user that created this session (absent for legacy sessions). */
   ownerId?: string;
   sessionName?: string;

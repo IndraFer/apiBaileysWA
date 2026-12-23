@@ -353,19 +353,19 @@ test("session health accepts the REST key, reports offline, and hides out-of-sco
     const online = await request();
     expect(online.status).toBe(200);
     expect(online.headers.get("Cache-Control")).toBe("no-store");
-    expect((await online.json()).data).toEqual({ connected: true, nextRetryAt: null });
+    expect((await online.json()).data).toEqual({ connected: true, state: "connected", reason: null, nextRetryAt: null, pairingMethod: null });
     const retryAt = Date.now() + 30 * 60_000;
     status.mockReturnValue({ exists: true, connected: false, user: null, qrCode: null });
     nextRetry.mockReturnValueOnce(retryAt);
     const retrying = await request();
     expect(retrying.status).toBe(503);
-    expect((await retrying.json()).data).toEqual({ connected: false, nextRetryAt: retryAt });
+    expect((await retrying.json()).data).toEqual({ connected: false, state: "retry_scheduled", reason: null, nextRetryAt: retryAt, pairingMethod: null });
     expect(saved).not.toHaveBeenCalled();
 
     status.mockReturnValue({ exists: false, connected: false, user: null, qrCode: null });
     const offline = await request();
     expect(offline.status).toBe(503);
-    expect((await offline.json()).data).toEqual({ connected: false, nextRetryAt: null });
+    expect((await offline.json()).data).toEqual({ connected: false, state: "disconnected", reason: null, nextRetryAt: null, pairingMethod: null });
     saved.mockResolvedValue([]);
     const missing = await request();
     expect(missing.status).toBe(404);

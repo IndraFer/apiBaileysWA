@@ -1,8 +1,10 @@
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -10,6 +12,7 @@ import {
 import { join } from "node:path";
 import type { AuthenticationState } from "@whiskeysockets/baileys";
 import { openFileKeys } from "@/baileys/authState/fileKeys";
+import type { SessionMetadata } from "@/baileys/types";
 import { decodeMetadataSecrets, encodeMetadataSecrets } from "@/baileys/authState/metadataSecrets";
 import config from "@/config";
 import logger from "@/lib/logger";
@@ -115,6 +118,32 @@ export function saveFileSessionMetadata(sessionId: string, metadata: unknown): v
   writeFileSync(metadataFile, JSON.stringify(encodeMetadataSecrets(metadata)), "utf-8");
 }
 
+/** Replace only the auth directory. The chat store remains at its original path. */
+export function resetFileAuthForPairing(sessionId: string, metadata: unknown): void {
+  const current = getSessionDir(sessionId);
+  const staging = mkdtempSync(join(SESSIONS_DIR, ".re-pair-"));
+  const next = join(staging, "next");
+  const previous = join(staging, "previous");
+  let moved = false;
+  let keepPrevious = false;
+  try {
+    mkdirSync(next, { mode: 0o700 });
+    writeFileSync(join(next, "metadata.json"), JSON.stringify(encodeMetadataSecrets(metadata)), { mode: 0o600 });
+    renameSync(current, previous);
+    moved = true;
+    renameSync(next, current);
+  } catch (err) {
+    if (moved) {
+      keepPrevious = true;
+      renameSync(previous, current);
+      keepPrevious = false;
+    }
+    throw err;
+  } finally {
+    if (!keepPrevious) rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 export function getFileSavedSessionsWithMetadata<T>(): Array<{ id: string; metadata: T | null }> {
   const ids = getFileSavedSessionIds();
   return ids.map((id) => {
@@ -180,6 +209,9 @@ export function cleanupOrphanSessionFiles(): { removed: string[] } {
     try {
       const stats = statSync(join(SESSIONS_DIR, entry.name));
       if (now - stats.mtimeMs > INCOMPLETE_DIR_AGE_MS) {
+        // Interrupted recovery retains its session even without credentials.
+        const metadata = getMetadataFile(id);
+        if (existsSync(metadata) && (JSON.parse(readFileSync(metadata, "utf8")) as SessionMetadata | null)?.recoveryAccount) continue;
         rmSync(join(SESSIONS_DIR, entry.name), { recursive: true, force: true });
         sessionDirs.delete(id);
         removed.push(entry.name);

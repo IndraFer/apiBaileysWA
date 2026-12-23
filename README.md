@@ -896,7 +896,7 @@ from moving the store when Redis comes back: sessions written during an outage
 stay where they were written. If the recorded backend is `redis` and Redis is
 unreachable, startup fails instead of falling back to files.
 
-**The update to Baileys 7.2.4 keeps existing credentials in place.** The gateway's
+**The update to Baileys 7.3.0 keeps existing credentials in place.** The gateway's
 file adapter uses the same `sessions/md_<id>/` paths and Baileys JSON format.
 It writes records by atomic replacement and can read the previous `.bak` copy
 when the primary is missing or unreadable as JSON. If neither copy is usable,
@@ -1329,6 +1329,58 @@ Content-Type: application/json
 }
 ```
 
+### Recover an Existing Session from Your Integration
+
+Use a **recovery-enabled Session Key** from your integration backend, not from
+browser JavaScript. An administrator can opt in a new key using a Dashboard
+login JWT for this one provisioning request. Existing keys are unchanged:
+
+```bash
+curl -X POST "$GATEWAY/dashboard/api/api-keys" \
+  -H "Authorization: Bearer $DASHBOARD_ADMIN_JWT" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"integration-recovery","session":"my-session","sessionRecovery":true}'
+```
+
+Copy the returned `data.token` into the integration's secret store. The session
+must already exist in the gateway. Subsequent requests use only this key:
+
+1. Read `GET /sessions/:sessionId/status`. Keep polling while `connecting`;
+   wait if `retry_scheduled` provides `nextRetryAt`. A `disconnected` state is
+   not evidence that WhatsApp needs relinking. Offer **Reconnect** for a
+   connection failure; review `connection_replaced`, `forbidden`, or
+   `incompatible_device` before retrying.
+2. `POST /sessions/:sessionId/reconnect` uses the saved auth without deleting
+   it. `connecting` means the attempt started, not that it succeeded. If the
+   gateway reports `pair_required` (for example, `logged_out`), offer **Pair
+   Again**. Do not automatically reset auth after a network failure.
+3. When the operator confirms in the integration, call
+   `POST /sessions/:sessionId/pair` with `{"confirm":true,"method":"qr"}` or
+   `{"confirm":true,"method":"code"}`. QR is the default. The gateway uses
+   the previously verified number; do not send a phone number in the request.
+   Explicit pairing discards the old WhatsApp auth but retains the Session Key,
+   ID, configuration, and local chat history. It does not interrupt an online
+   session, scheduled retry, or pairing in the other mode.
+4. Poll `GET /sessions/:sessionId/pair` while `state` is `pairing`. Show
+   `data.qrCode` or `data.pairingCode` to the authorized operator only. The
+   selected challenge is `null` until available. Scan the QR or enter the code
+   in **Linked Devices** from the original WhatsApp account, then check status.
+   Never log or cache the challenge. If the attempt fails, let the operator
+   start another confirmed attempt, including choosing the other method.
+
+Enable `connection.update` for the session and allow `CONNECTION_UPDATE` in
+`WEBHOOK_ALLOWED_EVENTS` (or use `ALL`). The `close` and `open` events carry
+`sessionId` plus `data.connection`, `state`, `reason`, and `nextRetryAt`. No
+recovery QR or pairing code is sent via webhook. Use events as a prompt to
+refresh status, not as guaranteed or ordered delivery. The last failure reason
+is held in bounded process memory; it may be unavailable after a restart.
+
+Send `x-api-key: <recovery-enabled-session-key>` or `Authorization: Bearer <key>`.
+A Global Send Key or a legacy global token cannot call the recovery endpoints.
+The two actions share a limit of three requests per minute per session. Do not
+use `freshAuth: true` as a fallback; that operation deletes the session and
+revokes its Session Keys.
+
 ### Send an Image
 
 ```bash
@@ -1679,7 +1731,7 @@ key you use for sends. In Uptime Kuma, use an HTTP(S) monitor and set the
 use the gateway service name instead of its public hostname. No separate key
 is required; only share the existing key with a trusted monitor.
 
-- `200`: `data: { "connected": true, "nextRetryAt": null }`.
+- `200`: `data.connected` is `true`, `state` is `connected`, and `nextRetryAt` is `null`.
 - `503`: the session is offline. `nextRetryAt` is a Unix timestamp in milliseconds
   when a retry is scheduled, otherwise `null`.
 - `404` with `data: null`: the session does not exist or is outside the key's
@@ -1819,7 +1871,7 @@ Outbound delivery is hardened per receiver URL (see `.env.example`):
 
 Available events:
 
-- `connection.update` — Connection state changes (QR, open, close)
+- `connection.update` — Connection opened or closed (status and retry timing), or a legacy session-creation QR update. Recovery QR and pairing codes are never sent here.
 - `messages.upsert` — Incoming and outgoing messages
 - `messages.update` — Message status updates (sent, delivered, read)
 - `messages.delete` — Messages deleted

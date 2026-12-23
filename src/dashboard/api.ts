@@ -714,6 +714,10 @@ dashboardApi.get("/sessions/:sessionId", (c) => {
   const sessionDenied = requireSessionAccess(c, sessionId);
   if (sessionDenied) return sessionDenied;
   const status = connectionManager.getSessionStatus(sessionId);
+  if (connectionManager.hasPendingRecovery(sessionId)) {
+    c.header("Cache-Control", "no-store");
+    return c.json({ success: true, data: { ...status, qrCode: null } });
+  }
   return c.json({ success: true, data: status });
 });
 
@@ -3046,7 +3050,7 @@ dashboardApi.get("/api-keys", async (c) => {
     // all-session key must never be visible outside admin.
     const visible = keys.filter(
       (key) =>
-        key.scope !== "global-send" && key.sessions.length > 0 &&
+        key.scope !== "global-send" && !key.sessionRecovery && key.sessions.length > 0 &&
         key.sessions.every((session) => session !== "*" && hasSessionAccess(c, session)),
     );
     return c.json({ success: true, data: visible });
@@ -3069,8 +3073,12 @@ dashboardApi.post("/api-keys", async (c) => {
     return c.json({ success: false, message: "label must be 2-64 characters" }, 400);
   }
 
+  if (body.sessionRecovery !== undefined && typeof body.sessionRecovery !== "boolean") {
+    return error(c, "sessionRecovery must be a boolean", 400);
+  }
   if (body.scope === "global-send") {
     if (!isAdminUser(c)) return error(c, "Only admins can create a Global Send Key", 403);
+    if (body.sessionRecovery) return error(c, "Global Send Keys cannot manage session recovery", 400);
     if (Object.hasOwn(body, "session")) return error(c, "A Global Send Key is not bound to a session", 400);
     try {
       const created = await createApiKey({ label, scope: "global-send" });
@@ -3080,6 +3088,9 @@ dashboardApi.post("/api-keys", async (c) => {
     }
   }
   if (body.scope !== undefined) return error(c, "Unknown API key scope", 400);
+  if (body.sessionRecovery && !isAdminUser(c)) {
+    return error(c, "Only admins can enable session recovery on a key", 403);
+  }
 
   const session = String(body.session ?? "").trim();
   if (!session) {
@@ -3112,7 +3123,7 @@ dashboardApi.post("/api-keys", async (c) => {
   }
 
   try {
-    const created = await createApiKey({ label, session, role: "user" });
+    const created = await createApiKey({ label, session, role: "user", sessionRecovery: body.sessionRecovery === true });
     return c.json(
       {
         success: true,
@@ -3138,7 +3149,7 @@ dashboardApi.delete("/api-keys/:id", async (c) => {
     const keys = await listApiKeys();
     const key = keys.find((entry) => entry.id === id);
     const admin = isAdminUser(c);
-    if (!key || (!admin && key.scope === "global-send")) {
+    if (!key || (!admin && (key.scope === "global-send" || key.sessionRecovery))) {
       return c.json({ success: false, message: "API key not found" }, 404);
     }
     if (

@@ -9,6 +9,7 @@ import { findApiKeyByToken, isGlobalSendToken, keyAllowsSession } from "@/servic
 export interface AuthData {
   role: "user" | "admin";
   scope?: "global-send";
+  sessionRecovery?: true;
   /** Short id of the API key that authenticated the request. */
   keyId?: string;
   label?: string;
@@ -96,6 +97,7 @@ async function authenticate(c: Context, next: Next, allowGlobalSend: boolean) {
         const auth: AuthData = {
           role: record.role,
           scope: record.scope,
+          sessionRecovery: record.sessionRecovery,
           keyId: record.id,
           label: record.label,
           sessions: record.sessions,

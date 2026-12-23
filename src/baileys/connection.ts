@@ -25,6 +25,7 @@ import { LRUCache } from "lru-cache";
 import NodeCache from "node-cache";
 import { toDataURL } from "qrcode";
 import { type AuthStateResult, useAuthState } from "@/baileys/authState";
+import { recoveryAccountOf } from "@/baileys/recoveryIdentity";
 import { downloadMediaFromMessages } from "@/baileys/helpers/downloadMedia";
 import {
   type MessageReaction,
@@ -35,7 +36,7 @@ import { isSystemMessage, shouldIgnoreJid } from "@/baileys/helpers/shouldIgnore
 import { downloadImageForVision } from "@/baileys/helpers/visionMedia";
 import { humanizeReadBeforeReply, resolveHumanizeOptions } from "@/baileys/replyEngine";
 import { MemoryStore } from "@/baileys/store/memoryStore";
-import type { SessionMetadata, SessionOptions, WebhookPayload } from "@/baileys/types";
+import type { SessionHealth, SessionMetadata, SessionOptions, WebhookPayload } from "@/baileys/types";
 import config from "@/config";
 import eventBus from "@/dashboard/eventBus";
 import logger, { baileysLogger, deepSanitizeObject } from "@/lib/logger";
@@ -294,6 +295,8 @@ export class BaileysConnection {
   private _isConnected = false;
   private _qrCode: string | null = null;
   private _pairingCode: string | null = null;
+  private failure: Pick<SessionHealth, "state" | "reason"> | null = null;
+  private recoveryVerified = false;
   /** LIDs already resolved on this connection; unresolved IDs are retried. */
   private lidResolved = new Set<string>();
   /** Deduplicates concurrent reconciliation requests. */
@@ -378,8 +381,19 @@ export class BaileysConnection {
     return this._nextRetryAt;
   }
 
+  get sessionHealth(): SessionHealth {
+    const pairingMethod = !this.recoveryVerified && !this.failure ? this.options.recoveryPairingMethod ?? null : null;
+    const state = this.isConnected ? "connected" : this.nextRetryAt !== null ? "retry_scheduled" :
+      this.failure?.state ?? (pairingMethod || this.qrCode || this.pairingCode ? "pairing" : "connecting");
+    return { connected: this.isConnected, state, reason: this.failure?.reason ?? null, nextRetryAt: this.nextRetryAt, pairingMethod };
+  }
+
+  private get recoveryPending(): boolean {
+    return !this.isConnected && Boolean(this.options?.recoveryAccount);
+  }
+
   get user() {
-    return this.socket?.user ?? null;
+    return this.recoveryPending ? null : this.socket?.user ?? null;
   }
 
   updateOptions(options: Partial<SessionOptions>) {
@@ -392,6 +406,7 @@ export class BaileysConnection {
 
   getSessionMetadata(): SessionMetadata {
     return {
+      recoveryAccount: this.options.recoveryAccount,
       ownerId: this.options.ownerId,
       sessionName: this.options.sessionName,
       clientName: this.options.clientName,
@@ -422,6 +437,13 @@ export class BaileysConnection {
 
     this.authResult = await useAuthState(this.sessionId, metadata);
     const { state, saveCreds } = this.authResult;
+    const expectedAccount = this.options.recoveryAccount;
+    const matchesAccount = () => !expectedAccount || recoveryAccountOf(state.creds.me?.id) === expectedAccount;
+    this.recoveryVerified = Boolean(!this.options.recoveryPairingMethod || state.creds.account);
+    if (expectedAccount && (state.creds.me ? !matchesAccount() : !this.options.recoveryPairingMethod)) {
+      throw new Error("Saved WhatsApp auth is missing or does not match the recovery account");
+    }
+    const verifiedAccount = () => this.recoveryVerified && matchesAccount();
 
     let version: [number, number, number] | undefined;
     try {
@@ -456,7 +478,10 @@ export class BaileysConnection {
         printQRInTerminal: false,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+          keys: makeCacheableSignalKeyStore({
+            ...state.keys,
+            set: (data) => this.writeAuth(() => verifiedAccount() ? state.keys.set(data) : undefined),
+          }, baileysLogger),
         },
         logger: baileysLogger,
         msgRetryCounterCache,
@@ -465,21 +490,24 @@ export class BaileysConnection {
         syncFullHistory: this.options.syncFullHistory ?? false,
         shouldIgnoreJid: (jid: string) => shouldIgnoreJid(jid),
         getMessage: async (key) => {
-          if (!key.remoteJid || !key.id) return undefined;
+          if ((expectedAccount && !this.isConnected) || !key.remoteJid || !key.id) return undefined;
           const msg = this.store.getMessage(key.remoteJid, key.id);
           return msg?.message || undefined;
         },
       });
     } catch (error) {
       logger.error("[%s] Failed to create socket: %s", this.sessionId, errorToString(error));
-      if (this.reconnectCount > 0) throw error;
+      if (this.reconnectCount > 0 || expectedAccount) throw error;
       this.options.onConnectionClose?.();
       return {};
     }
 
     this.socket = socket;
-    this.store.bind(socket.ev);
-    this.addEventListeners(saveCreds);
+    this.addLifecycleListeners(socket, async () => {
+      if (this.options.recoveryPairingMethod) delete state.creds.pairingCode;
+      await saveCreds();
+    }, verifiedAccount, Boolean(expectedAccount));
+    if (!expectedAccount) this.bindSessionEvents(socket);
 
     const phoneNumber = this.options.phoneNumber;
     const firstQr =
@@ -521,17 +549,81 @@ export class BaileysConnection {
       });
   }
 
-  private addEventListeners(saveCreds: () => Promise<void>) {
-    if (!this.socket) return;
-    const socket = this.socket;
+  private readonly authWrites = new Set<Promise<void>>();
 
-    socket.ev.on("creds.update", saveCreds);
+  private async writeAuth(write: () => void | Promise<void>): Promise<void> {
+    if (this.closing) return;
+    const pending = Promise.resolve(write());
+    this.authWrites.add(pending);
+    try {
+      await pending;
+    } finally {
+      this.authWrites.delete(pending);
+    }
+  }
 
-    // Ignore updates emitted by a socket that is already being disposed.
-    socket.ev.on("connection.update", async (update) => {
-      if (this.socket === socket) await this.handleConnectionUpdate(update);
+  private addLifecycleListeners(
+    socket: ReturnType<typeof makeWASocket>,
+    saveCreds: () => Promise<void>,
+    matchesAccount: () => boolean,
+    recovering: boolean,
+  ) {
+    let codeRequested = false;
+    socket.ev.on("creds.update", async ({ account, me }) => {
+      if (this.socket !== socket) return;
+      // requestPairingCode sets creds.me from the supplied number before WA confirms pairing.
+      if (!this.recoveryVerified && (!account || !me)) return;
+      if (recovering && me && recoveryAccountOf(me.id) !== this.options.recoveryAccount) {
+        return this.stopRecovery("account_mismatch");
+      }
+      this.recoveryVerified = true;
+      if (this.options.recoveryPairingMethod) this._pairingCode = null;
+      if (matchesAccount()) await this.writeAuth(saveCreds);
     });
+    socket.ev.on("connection.update", async (update) => {
+      if (this.socket !== socket) return;
+      if (recovering && !this.isConnected && update.connection === "open") {
+        if (!matchesAccount()) return this.stopRecovery("account_mismatch");
+        this.bindSessionEvents(socket);
+      } else if (recovering && !this.isConnected && update.connection !== "close") {
+        if (update.isNewLogin) this._qrCode = null;
+        if (!update.qr || this.recoveryVerified) return;
+        if (this.options.recoveryPairingMethod === "qr") {
+          const image = await toDataURL(update.qr);
+          if (this.socket === socket && !this.recoveryVerified) this._qrCode = image;
+        } else if (this.options.recoveryPairingMethod === "code" && !codeRequested) {
+          codeRequested = true;
+          await this.requestRecoveryCode(socket);
+        }
+        return;
+      }
+      await this.handleConnectionUpdate(update);
+    });
+  }
 
+  private async requestRecoveryCode(socket: ReturnType<typeof makeWASocket>) {
+    const phone = this.options.recoveryAccount;
+    if (!phone) return this.stopRecovery("pairing_code_failed");
+    try {
+      const code = await socket.requestPairingCode(phone);
+      if (this.socket === socket && !this.recoveryVerified) this._pairingCode = code;
+    } catch {
+      if (this.socket === socket && !this.recoveryVerified) await this.stopRecovery("pairing_code_failed");
+    }
+  }
+
+  private async stopRecovery(reason: "account_mismatch" | "pairing_code_failed" | "pairing_interrupted") {
+    this.failure = { state: "pair_required", reason };
+    this._qrCode = null;
+    this._pairingCode = null;
+    this._isConnected = false;
+    this.publishConnectionHealth("close");
+    await this.close();
+  }
+
+  private bindSessionEvents(socket: ReturnType<typeof makeWASocket>) {
+    if (this.socket !== socket) return;
+    this.store.bind(socket.ev);
     // Message events
     this.socket.ev.on("messages.upsert", async (m) => {
       const startedAt = Date.now();
@@ -690,16 +782,21 @@ export class BaileysConnection {
     if (connection === "open") {
       this._isConnected = true;
       this._qrCode = null;
+      this._pairingCode = null;
+      this.failure = null;
       this.reconnectCount = 0;
+      this.publishConnectionHealth("open");
       recordReconnect(this.sessionId);
       logger.info("[%s] Connected successfully", this.sessionId);
       this.lidResolved.clear();
       await this.reconcileLidRooms();
-      this.startDigestSweep();
+      if (this.isConnected) this.startDigestSweep();
+      return;
     }
 
     if (connection === "close") {
       this._isConnected = false;
+      this._qrCode = null;
       this.lidResolved.clear();
       this.lidReconcileInFlight = null;
       this.stopDigestSweep();
@@ -707,16 +804,25 @@ export class BaileysConnection {
       const error = lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
       const statusCode = error?.output?.statusCode;
       recordDisconnect(this.sessionId);
+      if (this.options.recoveryPairingMethod && !this.recoveryVerified) return this.stopRecovery("pairing_interrupted");
+      this._pairingCode = null;
+      this.failure = this.classifyDisconnect(statusCode);
       const delayMs = this.reconnectDelay(statusCode);
       if (delayMs !== null) {
         const socket = this.socket;
         this.socket = null;
         // With explicit startup, a transport close leaves the Baileys socket alive.
         await socket?.destroy();
-        this.scheduleReconnect(delayMs);
+        // Pair-success can request a restart before its credentials are written.
+        if (this.authWrites.size) await Promise.allSettled(this.authWrites);
+        if (!this.closing) {
+          this.scheduleReconnect(delayMs);
+          this.publishConnectionHealth("close");
+        }
         return;
       }
 
+      this.publishConnectionHealth("close");
       logger.info(
         "[%s] Connection closed permanently (statusCode: %d)",
         this.sessionId,
@@ -741,6 +847,25 @@ export class BaileysConnection {
       event: "connection.update",
       data: update,
     });
+  }
+
+  private publishConnectionHealth(connection: "open" | "close") {
+    void this.sendToWebhook({
+      sessionId: this.sessionId,
+      event: "connection.update",
+      data: { connection, ...this.sessionHealth },
+    }).catch(() => logger.warn("[%s] Could not enqueue connection webhook", this.sessionId));
+  }
+
+  private classifyDisconnect(code?: number): NonNullable<BaileysConnection["failure"]> {
+    switch (code) {
+      case DisconnectReason.loggedOut: return { state: "pair_required", reason: "logged_out" };
+      case DisconnectReason.connectionReplaced: return { state: "disconnected", reason: "connection_replaced" };
+      case DisconnectReason.forbidden: return { state: "disconnected", reason: "forbidden" };
+      case DisconnectReason.multideviceMismatch: return { state: "disconnected", reason: "incompatible_device" };
+      case DisconnectReason.restartRequired: return { state: "disconnected", reason: "restart_required" };
+      default: return { state: "disconnected", reason: "connection_lost" };
+    }
   }
 
   private reconnectDelay(statusCode?: number): number | null {
@@ -787,13 +912,17 @@ export class BaileysConnection {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this._nextRetryAt = null;
+      this.failure = null;
       void this.connect()
         .catch(async (err) => {
           recordReconnectFailure();
           logger.error("[%s] Reconnection failed: %s", this.sessionId, errorToString(err));
           const nextDelay = this.reconnectDelay();
+          if (this.closing) return;
+          this.failure = { state: "disconnected", reason: "reconnect_failed" };
+          if (nextDelay !== null) this.scheduleReconnect(nextDelay);
+          this.publishConnectionHealth("close");
           if (nextDelay === null) await this.close();
-          else this.scheduleReconnect(nextDelay);
         })
         .catch((err) =>
           logger.error("[%s] Reconnect cleanup failed: %s", this.sessionId, errorToString(err)),
@@ -2042,7 +2171,7 @@ export class BaileysConnection {
   // ──────────────────────────────────────
 
   private safeSocket() {
-    if (!this.socket) throw new BaileysNotConnectedError();
+    if (this.recoveryPending || !this.socket) throw new BaileysNotConnectedError();
     return this.socket;
   }
 
@@ -2459,6 +2588,7 @@ export class BaileysConnection {
    * store files that contain both rooms but no mapping event yet.
    */
   async reconcileLidRooms(): Promise<void> {
+    if (this.recoveryPending) return;
     const mapping = this.socket?.signalRepository?.lidMapping;
     if (!mapping) return;
     if (this.lidReconcileInFlight) return this.lidReconcileInFlight;
@@ -2521,6 +2651,8 @@ export class BaileysConnection {
       this.reconnectTimer = null;
     }
     this._nextRetryAt = null;
+    this._qrCode = null;
+    this._pairingCode = null;
     const socket = this.socket;
     this.socket = null;
     this._isConnected = false;
@@ -2528,9 +2660,8 @@ export class BaileysConnection {
     this.stopDigestSweep();
     this.stopHandoverSweep();
     await socket?.destroy();
-    if (this.authResult?.clearState) {
-      await this.authResult.clearState();
-    }
+    // Disposing transport never removes persisted credentials. Drain writes before auth can be replaced.
+    await Promise.allSettled(this.authWrites);
     if (this.clearOnlinePresenceTimeout) {
       clearTimeout(this.clearOnlinePresenceTimeout);
       this.clearOnlinePresenceTimeout = null;
@@ -2548,7 +2679,7 @@ export class BaileysConnection {
 
   async logout() {
     try {
-      await this.safeSocket().logout();
+      if (!this.recoveryPending) await this.socket?.logout();
     } catch (error) {
       logger.error("[%s] Logout error: %s", this.sessionId, errorToString(error));
     }

@@ -13,12 +13,14 @@ import {
   getFileSavedSessionIds,
   getFileSavedSessionsWithMetadata,
   listFileSessionsWithMetadata,
+  resetFileAuthForPairing,
   saveFileSessionMetadata,
   useFileAuthState,
 } from "./file";
 import {
   deleteRedisAuthState,
   getRedisSavedSessionIds,
+  resetRedisAuthForPairing,
   updateRedisSessionMetadata,
   useRedisAuthState,
 } from "./redis";
@@ -26,7 +28,6 @@ import {
 export interface AuthStateResult {
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
-  clearState?: () => Promise<void>;
 }
 
 interface BackendDecision {
@@ -193,12 +194,7 @@ export async function useAuthState(
 ): Promise<AuthStateResult> {
   if ((await resolveBackend()) === "redis") {
     logger.info("[AuthState] Using Redis auth state for session: %s", sessionId);
-    const { state, saveCreds } = await useRedisAuthState(sessionId, metadata);
-    return {
-      state,
-      saveCreds,
-      clearState: state.keys.clear as () => Promise<void>,
-    };
+    return useRedisAuthState(sessionId, metadata);
   }
 
   logger.info("[AuthState] Using file auth state for session: %s", sessionId);
@@ -250,6 +246,11 @@ export async function updateSessionMetadata(sessionId: string, metadata: unknown
     return;
   }
   saveFileSessionMetadata(sessionId, metadata);
+}
+
+export async function resetAuthForPairing(sessionId: string, metadata: unknown): Promise<void> {
+  if ((await resolveBackend()) === "redis") return resetRedisAuthForPairing(sessionId, metadata);
+  resetFileAuthForPairing(sessionId, metadata);
 }
 
 /**

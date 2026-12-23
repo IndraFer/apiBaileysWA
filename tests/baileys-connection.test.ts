@@ -21,13 +21,16 @@ function fixture(
   const originalConfig = { ...config.baileys };
   Object.assign(config.baileys, { autoConnect, maxRetries: 1, reconnectInterval: 1 });
   const saveCreds = spyOn({ save: async () => {} }, "save");
-  const auth = spyOn(authState, "useAuthState").mockResolvedValue({
+  const clearState = spyOn({ clear: async () => {} }, "clear");
+  const authResult = {
     state: {
       creds: { ...Baileys.initAuthCreds(), registered: paired },
       keys: { get: () => ({}), set: () => {} },
     },
     saveCreds,
-  });
+    clearState,
+  };
+  const auth = spyOn(authState, "useAuthState").mockResolvedValue(authResult);
   const version = spyOn(Baileys, "fetchLatestBaileysVersion").mockResolvedValue({
     version: [2, 3000, 1],
     isLatest: true,
@@ -61,6 +64,7 @@ function fixture(
     sockets,
     socketFactory,
     saveCreds,
+    clearState,
     retried: retried.promise,
     onClosed: onClosed.promise,
     onConnectionClose,
@@ -69,6 +73,7 @@ function fixture(
 
 function fakeSocket(settings: Parameters<typeof Baileys.default>[0], emitQr: boolean) {
   const ev = Baileys.makeEventBuffer(logger);
+  ev.on("creds.update", (update) => Object.assign(settings.auth?.creds ?? {}, update));
   const opening = Promise.withResolvers<void>();
   const connect = spyOn(
     {
@@ -111,6 +116,38 @@ function fakeSocket(settings: Parameters<typeof Baileys.default>[0], emitQr: boo
     },
   };
 }
+
+test("destroying a socket does not delete saved auth state", async () => {
+  const { connection, clearState } = fixture(true);
+  await connection.connect();
+  await connection.destroy();
+  expect(clearState).not.toHaveBeenCalled();
+});
+
+test("pending recovery refuses a different phone even if the socket emits open", async () => {
+  const { connection, sockets, saveCreds, onClosed } = fixture(true, { recoveryAccount: "628111111111", recoveryPairingMethod: "qr" });
+  await connection.connect();
+  const socket = sockets[0];
+  socket.ev.emit("connection.update", { qr: "fixture-qr" });
+  socket.ev.emit("creds.update", { account: {}, me: { id: "628222222222:2@s.whatsapp.net" } });
+  socket.ev.emit("connection.update", { connection: "open" });
+  await onClosed;
+  expect(connection.isConnected).toBe(false);
+  expect(connection.qrCode).toBeNull();
+  expect(saveCreds).not.toHaveBeenCalled();
+});
+
+test("recovery opens and saves only after the pinned phone is reported", async () => {
+  const { connection, sockets, saveCreds } = fixture(true, { recoveryAccount: "628111111111", recoveryPairingMethod: "qr" });
+  await connection.connect();
+  const socket = sockets[0];
+  socket.ev.emit("creds.update", {});
+  expect(saveCreds).not.toHaveBeenCalled();
+  socket.ev.emit("creds.update", { account: {}, me: { id: "628111111111:7@s.whatsapp.net" } });
+  socket.ev.emit("connection.update", { connection: "open" });
+  expect(connection.isConnected).toBe(true);
+  expect(saveCreds).toHaveBeenCalledTimes(1);
+});
 
 test("gateway leaves socket startup to Baileys in automatic mode", async () => {
   const { connection, sockets } = fixture(true);
@@ -176,6 +213,7 @@ test.each([true, false])(
       sockets.at(-1)?.fail(Baileys.DisconnectReason.connectionLost);
       await advance(0);
       expect(connection.nextRetryAt).toBe(Date.now() + gap);
+      expect(connection.sessionHealth).toMatchObject({ state: "retry_scheduled", reason: "connection_lost" });
       await advance(gap - 1);
       expect(sockets).toHaveLength(count);
       await advance(1);

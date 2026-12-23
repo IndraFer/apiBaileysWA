@@ -137,6 +137,15 @@ export async function getRedisSavedSessionIds<T>(options?: { requireAvailable?: 
   });
 }
 
+export async function resetRedisAuthForPairing(sessionId: string, metadata: unknown): Promise<void> {
+  assertValidSessionId(sessionId);
+  const redis = getRedis();
+  if (!redis?.isReady) throw new Error("Redis is not available for auth state");
+  const key = `${REDIS_KEY_PREFIX}:${sessionId}:authState`;
+  const raw = JSON.stringify(encodeMetadataSecrets(metadata));
+  await redis.multi().del(key).hSet(key, "metadata", raw).exec();
+}
+
 /**
  * Delete Redis auth state for a session.
  */

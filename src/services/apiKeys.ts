@@ -37,6 +37,7 @@ export interface ApiKeyRecord {
   hash: string;
   label: string;
   role: ApiKeyRole;
+  sessionRecovery?: true;
   /** Sessions this key may use. Global send records use the legacy wildcard for display isolation. */
   sessions: string[];
   createdAt: string;
@@ -48,6 +49,7 @@ export interface ApiKeyRecord {
 export interface ApiKeySummary {
   id: string;
   scope?: "global-send";
+  sessionRecovery?: true;
   label: string;
   role: ApiKeyRole;
   sessions: string[];
@@ -59,6 +61,7 @@ export interface ApiKeySummary {
 export interface ApiKeyAuth {
   id: string;
   scope?: "global-send";
+  sessionRecovery?: true;
   label: string;
   role: ApiKeyRole;
   sessions: string[];
@@ -125,6 +128,7 @@ function parseRecord(hash: string, raw: string): ApiKeyRecord | null {
       hash,
       label: typeof parsed.label === "string" ? parsed.label : "unnamed",
       role: parsed.role === "admin" ? "admin" : "user",
+      ...(parsed.sessionRecovery === true ? { sessionRecovery: true } : {}),
       sessions: Array.isArray(parsed.sessions)
         ? parsed.sessions.filter((value): value is string => typeof value === "string")
         : ["*"],
@@ -142,6 +146,7 @@ function toSummary(record: ApiKeyRecord): ApiKeySummary {
   return {
     id: shortId(record.hash),
     ...(isGlobalSendRecord(record.hash) ? { scope: "global-send" as const } : {}),
+    ...(record.sessionRecovery ? { sessionRecovery: true } : {}),
     label: record.label,
     role: record.role,
     sessions: record.sessions,
@@ -152,7 +157,8 @@ function toSummary(record: ApiKeyRecord): ApiKeySummary {
 }
 
 /** Merge file and Redis records; Redis wins when both exist. */
-async function readAllRecords(): Promise<Map<string, ApiKeyRecord>> {
+async function readAllRecords(requireRedis = false): Promise<Map<string, ApiKeyRecord>> {
+  if (requireRedis && !getRedis()?.isReady) throw new Error("Redis is unavailable; revocation was not confirmed");
   const merged = new Map<string, ApiKeyRecord>();
 
   for (const [hash, record] of Object.entries(readFileStore().keys)) {
@@ -169,6 +175,7 @@ async function readAllRecords(): Promise<Map<string, ApiKeyRecord>> {
           if (record) merged.set(hash, record);
         }
       } catch (error) {
+        if (requireRedis) throw error;
         logger.warn("[ApiKeys] Redis read failed, using file store: %s", (error as Error).message);
       }
     }
@@ -251,8 +258,8 @@ export async function listApiKeys(): Promise<ApiKeySummary[]> {
 }
 
 export async function createApiKey(input: { label: string } & (
-  | { session: string; role?: ApiKeyRole; scope?: never }
-  | { scope: "global-send"; session?: never; role?: never }
+  | { session: string; role?: ApiKeyRole; scope?: never; sessionRecovery?: boolean }
+  | { scope: "global-send"; session?: never; role?: never; sessionRecovery?: never }
 )): Promise<{ token: string; key: ApiKeySummary }> {
   await migrateLegacyKeys();
 
@@ -264,6 +271,7 @@ export async function createApiKey(input: { label: string } & (
     hash: global ? `${GLOBAL_SEND_HASH_PREFIX}${hash}` : hash,
     label: input.label.trim() || "unnamed",
     role: input.role === "admin" ? "admin" : "user",
+    ...(!global && input.sessionRecovery ? { sessionRecovery: true } : {}),
     sessions: global ? ["*"] : [input.session.trim()],
     createdAt: new Date().toISOString(),
     lastUsedAt: null,
@@ -280,7 +288,7 @@ export async function revokeApiKey(idPrefix: string): Promise<boolean> {
     (entry) => shortId(entry.hash) === idPrefix || entry.hash === idPrefix,
   );
   if (!record) return false;
-  if (isGlobalSendRecord(record.hash)) {
+  if (isGlobalSendRecord(record.hash) || record.sessionRecovery) {
     // Do not claim revocation while a configured Redis mirror may still accept the key.
     const redis = getRedis();
     if (config.redis.enabled && !redis?.isReady) {
@@ -301,15 +309,17 @@ export async function revokeApiKey(idPrefix: string): Promise<boolean> {
 
 /** Remove keys scoped to a session that is being deleted. Wildcard keys stay. */
 export async function revokeApiKeysForSession(sessionId: string): Promise<number> {
-  const records = await readAllRecords();
-  let removed = 0;
-  for (const record of records.values()) {
-    if (record.sessions.includes(sessionId)) {
-      await deleteRecord(record.hash);
-      removed += 1;
-    }
-  }
-  return removed;
+  const redis = getRedis();
+  const records = await readAllRecords(config.redis.enabled || Boolean(redis?.isReady));
+  const hashes = [...records.values()].filter((record) => record.sessions.includes(sessionId)).map((record) => record.hash);
+  if (hashes.length === 0) return 0;
+  if (redis?.isReady) await redis.hDel(HASHED_STORE, hashes);
+  else if (config.redis.enabled) throw new Error("Redis is unavailable; revocation was not confirmed");
+  const store = readFileStore();
+  const keys = { ...store.keys };
+  for (const hash of hashes) delete keys[hash];
+  writeFileStore({ ...store, keys });
+  return hashes.length;
 }
 
 /**
@@ -358,9 +368,12 @@ export async function findApiKeyByToken(token: string): Promise<ApiKeyAuth | nul
   }
 
   if (!record) return null;
-  // Authentication must not rewrite a global key and race with its revocation.
+  // Authentication must not rewrite privileged keys and race with revocation.
   if (global) return {
     id: shortId(hash), scope: "global-send", label: record.label, role: "user", sessions: ["*"],
+  };
+  if (record.sessionRecovery) return {
+    id: shortId(hash), sessionRecovery: true, label: record.label, role: record.role, sessions: record.sessions,
   };
   return touch(record);
 }
