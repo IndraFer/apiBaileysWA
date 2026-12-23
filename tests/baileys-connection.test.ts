@@ -203,9 +203,11 @@ async function advance(ms: number) {
   for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => nativeSetImmediate(resolve));
 }
 
-test("an open socket pauses stale browser typing before going offline without disconnecting", async () => {
+test.each([[0, 12_000], [0.99999, 18_000]])("stale browser typing expires within the configured range (draw %s)", async (draw, expiryMs) => {
   jest.useFakeTimers();
   cleanups.push(() => { jest.useRealTimers(); });
+  const random = spyOn(Math, "random").mockReturnValue(draw);
+  cleanups.push(() => { random.mockRestore(); });
   const { connection, sockets } = fixture(true);
   const saved = { ...config.humanize };
   Object.assign(config.humanize, { presenceOfflineMinMs: 1_000, presenceOfflineMaxMs: 1_000 });
@@ -228,7 +230,9 @@ test("an open socket pauses stale browser typing before going offline without di
   expect((await presence("composing", browser)).status).toBe(200);
   await advance(500);
   expect((await presence("recording", otherRoom)).status).toBe(200);
-  await advance(11_500);
+  await advance(expiryMs - 501);
+  expect(socket.sendPresenceUpdate.mock.calls).toEqual([["composing", browser], ["recording", otherRoom]]);
+  await advance(1);
   expect(socket.sendPresenceUpdate.mock.calls).toEqual([["composing", browser], ["recording", otherRoom], ["paused", browser]]);
   expect((await presence("paused", otherRoom)).status).toBe(200);
   expect(socket.sendPresenceUpdate.mock.calls.slice(-2)).toEqual([["paused", otherRoom], ["unavailable"]]);

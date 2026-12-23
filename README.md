@@ -2073,8 +2073,8 @@ baileys-wa-api/
 
 ### Typing and Online Presence
 
-For the built-in dashboard and `POST /chats/:sessionId/presence`, `composing`
-(or `recording`) lasts up to 12 seconds from the latest update for that chat.
+For the built-in dashboard and `POST /chats/:sessionId/presence`, each `composing`
+or `recording` update resets that chat's timeout to a random 12–18 seconds.
 While the user is still typing, refresh it every 5–9 seconds. Send `paused`
 when the user stops or leaves the page. If that request never reaches the
 gateway, it attempts to send `paused` when the timer expires. Presence belongs

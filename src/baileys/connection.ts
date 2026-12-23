@@ -2415,7 +2415,8 @@ export class BaileysConnection {
       return;
     }
     this.presenceActivity++;
-    if (!this.trackTyping(socket, jid, options?.internalTyping ? 90_000 : 12_000)) return;
+    const durationMs = options?.internalTyping ? 90_000 : randomDelay(12_000, 18_000);
+    if (!this.trackTyping(socket, jid, durationMs)) return;
     if (this.presenceOnline) this.armPresenceOffline(socket);
     await socket.sendPresenceUpdate(type, jid);
   }
