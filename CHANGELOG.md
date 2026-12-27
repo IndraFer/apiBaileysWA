@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.2.2] - 2026-12-27
+
+### Fixed
+
+- randomize stale typing timeout
+
+### Security
+
+- verify attachment MIME before Unified Send
+
 ## [4.2.1] - 2026-12-23
 
 ### Fixed
