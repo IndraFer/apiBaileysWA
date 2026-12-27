@@ -84,7 +84,7 @@ Live updates: a 20s poll plus the existing event stream, both coalesced. A hidde
 tab stops both; returning to the tab refreshes at most once every few seconds, so
 rapid tab switching cannot spam the API.
 
-Charts use the locally served Chart.js 4.6.3 bundle with SRI. If that asset is
+Charts use the locally served Chart.js 4.6.4 bundle with SRI. If that asset is
 unavailable, the numeric cards still work.
 
 ## 🚀 Quick Start
@@ -896,7 +896,7 @@ from moving the store when Redis comes back: sessions written during an outage
 stay where they were written. If the recorded backend is `redis` and Redis is
 unreachable, startup fails instead of falling back to files.
 
-**The update to Baileys 7.3.0 keeps existing credentials in place.** The gateway's
+**The gateway uses Baileys 7.3.1 without changing its auth-state storage format.** Its
 file adapter uses the same `sessions/md_<id>/` paths and Baileys JSON format.
 It writes records by atomic replacement and can read the previous `.bak` copy
 when the primary is missing or unreadable as JSON. If neither copy is usable,
@@ -918,8 +918,8 @@ semantics. `MAX_SESSIONS_PER_USER` (default 3) and `MAX_SESSIONS_PER_MANAGER`
 Deleting a user can revoke every session they own (logout + credentials).
 
 **Dashboard markup is sanitized before insertion.** `UI.setHtml` uses
-DOMPurify 3.5.1 and fails closed to text if the sanitizer is unavailable.
-DOMPurify and Chart.js 4.6.3 are installed with the app and served locally with
+DOMPurify 3.5.2 and fails closed to text if the sanitizer is unavailable.
+DOMPurify and Chart.js 4.6.4 are installed with the app and served locally with
 SRI. The dashboard uses system fonts when no preferred font is installed.
 
 **CSP and CDNs.** By default, scripts are same-origin only. Existing deployments

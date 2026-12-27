@@ -27,30 +27,30 @@
 		"cleanup-sessions": "bun scripts/cleanup-sessions.ts"
 	},
 	"dependencies": {
-		"@hono/node-server": "^2.1.13",
-		"@hono/zod-openapi": "^1.6.3",
-		"@whiskeysockets/baileys": "7.3.0",
+		"@hono/node-server": "^2.2.0",
+		"@hono/zod-openapi": "^1.7.1",
+		"@whiskeysockets/baileys": "7.3.1",
 		"bcryptjs": "^3.0.3",
-		"chart.js": "4.6.3",
-		"dompurify": "3.5.1",
+		"chart.js": "4.6.4",
+		"dompurify": "3.5.2",
 		"fflate": "^0.8.4",
-		"hono": "^5.0.3",
-		"lru-cache": "^11.6.0",
+		"hono": "^5.0.6",
+		"lru-cache": "^11.6.8",
 		"node-cache": "^5.1.2",
 		"pino": "^10.4.0",
 		"pino-pretty": "^13.2.0",
 		"qrcode": "^1.5.4",
-		"redis": "^6.3.1",
-		"sharp": "^0.35.5",
-		"swagger-ui-dist": "^5.34.1",
+		"redis": "^6.4.0",
+		"sharp": "^0.35.6",
+		"swagger-ui-dist": "^5.36.0",
 		"yauzl": "3.4.0",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.11",
+		"@biomejs/biome": "^2.6.12",
 		"@types/qrcode": "^1.5.6",
 		"@types/yauzl": "3.4.0",
-		"bun-types": "^1.4.4",
+		"bun-types": "^1.5.0",
 		"tsx": "^4.23.16"
 	}
 }
