@@ -1442,9 +1442,42 @@ For a Global Send Key, the same example with an explicit sender is:
 | `type` | Required fields |
 |---|---|
 | `text` (default) | `messages` |
-| `image` | `media.url`; `messages` becomes the caption |
-| `document` | `media.url`, optional `media.filename`, `media.mimetype` |
+| `image` | `media.url` pointing to JPEG or PNG; `messages` becomes the caption |
+| `document` | `media.url`; optional `media.filename`, `media.mimetype`, and caption in `messages`. See formats below. |
 | `location` | `location.latitude`, `location.longitude`, optional `name`/`address` |
+
+Unified Send (including `/messages`) downloads HTTP(S) attachments up to 16 MiB.
+The gateway detects known MIME types from the bytes, not from the URL, HTTP
+`Content-Type`, or filename.
+
+| Format | Send as | Check performed |
+|---|---|---|
+| JPEG, PNG | `image` or `document` | File framing and image metadata, up to 40 megapixels |
+| GIF, WebP | `document` | File framing and image metadata, up to 40 megapixels |
+| PDF | `document` | Header and end marker |
+| ZIP | `document` | Archive directory, up to 4,096 entries; no extraction |
+| DOCX, XLSX, PPTX | `document` | ZIP directory, expected main part and relationships entry, and its type in the Office manifest (up to 128 KiB) |
+| SVG | `document` | UTF-8 opening `<svg>` element with the SVG namespace in the first 16 KiB; not rendered by the gateway |
+
+Omit `media.mimetype` for a recognized file. If supplied, it must match the
+result. A document filename must be a basename; omit its extension to have
+the gateway add the detected extension. Office variants not recognized as
+DOCX, XLSX, or PPTX may be treated as generic ZIP, not as the corresponding
+Office subtype.
+
+**Unrecognized formats:** To send an unrecognized file (for example, CSV or
+legacy `.doc`) as unverified bytes, explicitly set `type` to `document` and
+`media.mimetype` to `application/octet-stream`. Use a filename that does not
+claim a recognized extension, or omit it to use `document.bin`. This option
+does not override failures for recognized formats or MIME mismatches. Files
+rejected by the attachment checks return HTTP `415` with
+`MEDIA_TYPE_UNSUPPORTED`, `MEDIA_MIME_MISMATCH`, or `MEDIA_FILENAME_INVALID`.
+
+These checks identify formats; they are not a malware scan. They do not
+validate entire files, inspect archive payloads, sanitize active SVG/PDF
+content, or confirm that recipients can open the file. Only send files you
+trust, or scan them separately before sending. Other send endpoints have
+separate media contracts.
 
 ```bash
 # Image with caption
@@ -1516,7 +1549,7 @@ Content-Type: application/json
       "properties": {
         "url": { "type": "string", "description": "Public file URL." },
         "filename": { "type": "string", "description": "Displayed file name." },
-        "mimetype": { "type": "string", "description": "MIME type, e.g. application/pdf." }
+        "mimetype": { "type": "string", "description": "Omit to use the detected MIME; if supplied it must match. Use application/octet-stream only to send an unrecognized format as an unverified document." }
       }
     },
     "location": {

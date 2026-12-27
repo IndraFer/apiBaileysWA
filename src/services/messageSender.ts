@@ -8,6 +8,8 @@
  * itself instead of guessing.
  */
 import type { AnyMessageContent, WAMessage } from "@whiskeysockets/baileys";
+import sharp from "sharp";
+import { fromBufferPromise, type Entry } from "yauzl";
 import connectionManager from "@/baileys/connectionManager";
 import config from "@/config";
 import { validateOutboundUrl } from "@/lib/urlGuard";
@@ -15,7 +17,7 @@ import type { UnifiedSendInput } from "@/schemas/message";
 import { fetchOutboundMedia, OutboundMediaError } from "@/services/outboundMedia";
 import { formatGroup, formatPhone } from "@/utils/phone";
 
-export type SendErrorStatus = 400 | 403 | 404 | 409 | 429 | 504;
+export type SendErrorStatus = 400 | 403 | 404 | 409 | 415 | 429 | 504;
 
 export type SendErrorCode =
   | "INVALID_REQUEST"
@@ -24,6 +26,9 @@ export type SendErrorCode =
   | "GROUP_NOT_ALLOWED"
   | "RECEIVER_NOT_ON_WHATSAPP"
   | "MEDIA_URL_BLOCKED"
+  | "MEDIA_TYPE_UNSUPPORTED"
+  | "MEDIA_MIME_MISMATCH"
+  | "MEDIA_FILENAME_INVALID"
   | "SESSION_BUSY"
   | "SEND_TIMEOUT";
 
@@ -144,7 +149,6 @@ function assertMediaUrl(url: string): void {
       code: "MEDIA_URL_BLOCKED",
       field: "media.url",
       hint: "Use a public http(s) URL. If the media host is intentionally internal, set MEDIA_BLOCK_INTERNAL=false.",
-      details: { url },
     });
   }
 }
@@ -159,17 +163,166 @@ async function mediaBytes(url: string): Promise<Buffer> {
   }
 }
 
+const OPAQUE_MIME = "application/octet-stream";
+const OFFICE_TYPES = [
+  { part: "word/document.xml", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", extension: ".docx" },
+  { part: "xl/workbook.xml", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", extension: ".xlsx" },
+  { part: "ppt/presentation.xml", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation", extension: ".pptx" },
+] as const;
+const MEDIA_EXTENSIONS = {
+  "image/jpeg": [".jpg", ".jpeg"],
+  "image/png": [".png"],
+  "image/gif": [".gif"],
+  "image/webp": [".webp"],
+  "image/svg+xml": [".svg"],
+  "application/pdf": [".pdf"],
+  "application/zip": [".zip"],
+  [OFFICE_TYPES[0].mime]: [OFFICE_TYPES[0].extension],
+  [OFFICE_TYPES[1].mime]: [OFFICE_TYPES[1].extension],
+  [OFFICE_TYPES[2].mime]: [OFFICE_TYPES[2].extension],
+  [OPAQUE_MIME]: [".bin"],
+} satisfies Record<string, string[]>;
+
+type AttachmentMime = keyof typeof MEDIA_EXTENSIONS;
+const VERIFIED_EXTENSIONS = new Set(Object.entries(MEDIA_EXTENSIONS)
+  .filter(([mime]) => mime !== OPAQUE_MIME).flatMap(([, extensions]) => extensions));
+const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
+const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
+const JPEG_SIGNATURE = Buffer.from("ffd8ff", "hex");
+const JPEG_END = Buffer.from("ffd9", "hex");
+const MAX_IMAGE_PIXELS = 40_000_000;
+const MAX_ZIP_ENTRIES = 4096;
+const MAX_MANIFEST_BYTES = 128 * 1024;
+
+function xmlAttributes(tag: string): Map<string, string> {
+  return new Map(Array.from(tag.matchAll(/\s+([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g),
+    ([, key, double, single]) => [key, double ?? single]));
+}
+
+async function detectZipMime(bytes: Buffer): Promise<AttachmentMime | null> {
+  try {
+    const zip = await fromBufferPromise(bytes, { strictFileNames: true });
+    try {
+      if (zip.entryCount > MAX_ZIP_ENTRIES) return null;
+      let manifest: Entry | undefined;
+      const names = new Set<string>();
+      for await (const entry of zip.eachEntry()) {
+        if (names.has(entry.fileName)) return null;
+        names.add(entry.fileName);
+        if (entry.fileName === "[Content_Types].xml") manifest = entry;
+      }
+      const office = OFFICE_TYPES.filter(({ part }) => names.has(part));
+      if (!manifest || !names.has("_rels/.rels") || office.length !== 1) return "application/zip";
+      if (manifest.uncompressedSize > MAX_MANIFEST_BYTES) return null;
+
+      // Read only the bounded manifest, never unpack archive entries to disk.
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of await zip.openReadStreamPromise(manifest)) {
+        size += chunk.length;
+        if (size > MAX_MANIFEST_BYTES) return null;
+        chunks.push(chunk);
+      }
+      const xml = Buffer.concat(chunks).toString("utf8");
+      const { part, mime } = office[0];
+      // Match declarations, not strings in comments, CDATA, or processing instructions.
+      const tokens = xml.matchAll(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|<Override\b((?:\s+[\w:.-]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))+)\s*\/>/g);
+      for (const [, attributes] of tokens) {
+        if (attributes === undefined) continue;
+        const attrs = xmlAttributes(attributes);
+        if (attrs.get("PartName") === `/${part}` && attrs.get("ContentType") === `${mime}.main+xml`) return mime;
+      }
+      return "application/zip";
+    } finally {
+      zip.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function detectSvgMime(bytes: Buffer): AttachmentMime | null | undefined {
+  // Recognize a standard UTF-8 SVG root only. Do not render or expand XML.
+  const root = bytes.toString("utf8", 0, 16 * 1024)
+    .replace(/^\s*(?:<\?xml\s[^?]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*/, "");
+  if (!/^<svg(?:\s|\/?>)/.test(root)) return undefined;
+  const tag = /^<svg((?:\s+[\w:.-]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))*)\s*\/?>/.exec(root);
+  return tag && xmlAttributes(tag[1]).get("xmlns") === "http://www.w3.org/2000/svg" ? "image/svg+xml" : null;
+}
+
+function rasterFormat(bytes: Buffer, header: string): "jpeg" | "png" | "gif" | "webp" | null | undefined {
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return bytes.subarray(-12).equals(PNG_END) ? "png" : null;
+  if (bytes.subarray(0, 3).equals(JPEG_SIGNATURE)) return bytes.subarray(-2).equals(JPEG_END) ? "jpeg" : null;
+  if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return bytes.at(-1) === 0x3b ? "gif" : null;
+  if (header.startsWith("RIFF") && header.endsWith("WEBP")) return bytes.readUInt32LE(4) === bytes.length - 8 ? "webp" : null;
+  return undefined;
+}
+
+// null means a recognized candidate failed its checks. Only undefined may use opaque delivery.
+async function detectAttachmentMime(bytes: Buffer): Promise<AttachmentMime | null | undefined> {
+  const header = bytes.toString("latin1", 0, 12);
+  if (header.startsWith("%PDF-")) {
+    return /^%PDF-(?:1\.[0-7]|2\.0)[\r\n]/.test(header) &&
+      /(?:^|[\r\n])%%EOF[\t \r\n]*$/.test(bytes.subarray(-1024).toString("latin1")) ? "application/pdf" : null;
+  }
+  if (header.startsWith("PK\x03\x04") || header.startsWith("PK\x05\x06")) return detectZipMime(bytes);
+  const format = rasterFormat(bytes, header);
+  if (format === undefined) return detectSvgMime(bytes);
+  if (format === null) return null;
+
+  try {
+    const metadata = await sharp(bytes, { limitInputPixels: MAX_IMAGE_PIXELS, failOn: "warning" }).metadata();
+    if (metadata.format === format && metadata.width && metadata.height && metadata.width * metadata.height <= MAX_IMAGE_PIXELS) {
+      return `image/${format}`;
+    }
+  } catch {
+    // Do not expose parser messages or forward files whose metadata cannot be read.
+  }
+  return null;
+}
+
+function documentFilename(filename: string | undefined, mime: AttachmentMime): string {
+  const extensions: readonly string[] = MEDIA_EXTENSIONS[mime];
+  const name = filename?.trim() || "document";
+  const extension = /\.[^.]+$/.exec(name)?.[0].toLowerCase();
+  const result = extension ? name : `${name}${extensions[0]}`;
+  if (result.length > 128 || /[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) || name.startsWith(".") || name.endsWith(".") ||
+      (extension && (mime === OPAQUE_MIME ? VERIFIED_EXTENSIONS.has(extension) : !extensions.includes(extension)))) {
+    throw new MessageSendError("Filename must be a safe basename with the matching file extension", {
+      status: 415, code: "MEDIA_FILENAME_INVALID", field: "media.filename", retryable: false,
+    });
+  }
+  return result;
+}
+
+async function attachmentContent(input: UnifiedSendInput): Promise<AnyMessageContent> {
+  const bytes = await mediaBytes(input.media?.url ?? "");
+  const detected = await detectAttachmentMime(bytes);
+  const declared = input.media?.mimetype?.toLowerCase();
+  const mime = detected === undefined && declared === OPAQUE_MIME && input.type === "document" ? OPAQUE_MIME : detected;
+  if (!mime || (input.type === "image" && mime !== "image/jpeg" && mime !== "image/png")) {
+    throw new MessageSendError("The downloaded file is not a supported attachment for this message type", {
+      status: 415, code: "MEDIA_TYPE_UNSUPPORTED", field: "media.url", retryable: false,
+      hint: "Use JPEG or PNG for image, or a recognized format for document. For unrecognized formats, explicitly use application/octet-stream with type document.",
+    });
+  }
+  if (declared !== undefined && declared !== mime) {
+    throw new MessageSendError("Declared media MIME does not match the downloaded file", {
+      status: 415, code: "MEDIA_MIME_MISMATCH", field: "media.mimetype", retryable: false,
+      hint: "Omit media.mimetype or use the detected MIME.", details: { detectedMime: mime },
+    });
+  }
+  const caption = input.messages;
+  return input.type === "image" ? { image: bytes, mimetype: mime, caption } : {
+    document: bytes, mimetype: mime, fileName: documentFilename(input.media?.filename, mime), caption,
+  };
+}
+
 async function contentFor(input: UnifiedSendInput): Promise<AnyMessageContent> {
   switch (input.type) {
     case "image":
-      return { image: await mediaBytes(input.media?.url ?? ""), caption: input.messages };
     case "document":
-      return {
-        document: await mediaBytes(input.media?.url ?? ""),
-        mimetype: input.media?.mimetype ?? "application/octet-stream",
-        fileName: input.media?.filename ?? "document",
-        caption: input.messages,
-      };
+      return attachmentContent(input);
     case "location": {
       const location = input.location;
       if (!location) {
