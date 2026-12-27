@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.2.3] - 2026-12-27
+
+### Changed
+
+- update Baileys and refresh dependencies
+
 ## [4.2.2] - 2026-12-27
 
 ### Fixed
