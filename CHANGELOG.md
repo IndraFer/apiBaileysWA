@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.3.3] - 2026-12-30
+
+### Fixed
+
+- abort typing and pacing delays immediately when automatic reply is cancelled
+
 ## [4.3.2] - 2026-12-30
 
 ### Fixed
