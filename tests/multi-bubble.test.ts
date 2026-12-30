@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { WAMessage } from "@whiskeysockets/baileys";
 import { BaileysConnection } from "@/baileys/connection";
 import config from "@/config";
@@ -18,6 +19,7 @@ import {
   splitSafeParagraphs,
   stripBubbleMarkers,
 } from "@/services/bubbleSplitter";
+import type { ConversationRouter } from "@/services/conversationRouter";
 import { clearTakeover, setTakeover } from "@/services/manualTakeover";
 
 const originalFetch = globalThis.fetch;
@@ -78,11 +80,25 @@ function createConnectionFixture(
   const internal = session as unknown as {
     _isConnected: boolean;
     socket: unknown;
-    deliverAiReply: (conversationId: string, text: string, lastMessage: WAMessage) => Promise<void>;
+    aiRouter: ConversationRouter;
+    deliverAiReply: (
+      conversationId: string,
+      text: string,
+      lastMessage: WAMessage,
+      rng?: () => number,
+    ) => Promise<void>;
     generateAiReply: (
       input: { conversationId: string; texts: string[] },
       isCurrent: () => boolean,
     ) => Promise<{ ok: boolean; text?: string | null; error?: string }>;
+    buildHistory: (
+      conversationId: string,
+      currentTexts: string[],
+    ) => Array<{ role: "user" | "assistant"; content: string }>;
+    handleMessagesUpsert: (payload: {
+      messages: WAMessage[];
+      type: "notify" | "append";
+    }) => Promise<void>;
   };
 
   internal.socket = {
@@ -122,6 +138,13 @@ function inboundMsg(remoteJid: string, id = `msg-${randomUUID()}`): WAMessage {
     message: { conversation: "Halo kak" },
     messageTimestamp: Math.floor(Date.now() / 1000),
   };
+}
+
+function saveToStore(session: BaileysConnection, msg: WAMessage): void {
+  const store = session.getStore() as unknown as {
+    addMessage: (jid: string, message: WAMessage) => boolean;
+  };
+  store.addMessage(msg.key.remoteJid ?? "", msg);
 }
 
 describe("bubbleSplitter", () => {
@@ -268,24 +291,34 @@ describe("aiAgent prompt guidance", () => {
 });
 
 describe("aiHistory coalescing", () => {
-  test("merges consecutive assistant bubbles within gap into one turn", () => {
+  test("merges consecutive assistant bubbles only when they share the same turnId", () => {
     const base = 1_700_000_000_000;
     const turns = selectHistory(
       [
         { text: "Halo", fromMe: false, timestamp: base },
-        { text: "Hai kak!", fromMe: true, timestamp: base + 2000 },
-        { text: "Ada yang bisa dibantu?", fromMe: true, timestamp: base + 4000 },
-        { text: "Mau tanya harga", fromMe: false, timestamp: base + 10000 },
-        // Separate assistant turn much later (>30s)
-        { text: "Cek lagi ya kak", fromMe: true, timestamp: base + 60000 },
+        { text: "Hai kak!", fromMe: true, timestamp: base + 2000, turnId: "t1" },
+        { text: "Ada yang bisa dibantu?", fromMe: true, timestamp: base + 4000, turnId: "t1" },
+        // Same turnId even past 30s still merges because turnId is explicit.
+        { text: "Silakan info kebutuhan.", fromMe: true, timestamp: base + 45000, turnId: "t1" },
+        // Adjacent fromMe without turnId (staff / REST API) must NOT merge.
+        { text: "Pesan staf 1", fromMe: true, timestamp: base + 46000 },
+        { text: "Pesan staf 2", fromMe: true, timestamp: base + 47000 },
+        // Different turnId must NOT merge.
+        { text: "Turn kedua", fromMe: true, timestamp: base + 48000, turnId: "t2" },
       ],
-      { maxMessages: 3, maxAgeMs: 0, maxChars: 0, now: base + 70000 },
+      { maxMessages: 10, maxAgeMs: 0, maxChars: 0, now: base + 70000 },
     );
 
-    expect(turns).toHaveLength(3);
-    expect(turns[0]).toEqual({ role: "assistant", content: "Hai kak!\n\nAda yang bisa dibantu?" });
-    expect(turns[1]).toEqual({ role: "user", content: "Mau tanya harga" });
-    expect(turns[2]).toEqual({ role: "assistant", content: "Cek lagi ya kak" });
+    expect(turns).toEqual([
+      { role: "user", content: "Halo" },
+      {
+        role: "assistant",
+        content: "Hai kak!\n\nAda yang bisa dibantu?\n\nSilakan info kebutuhan.",
+      },
+      { role: "assistant", content: "Pesan staf 1" },
+      { role: "assistant", content: "Pesan staf 2" },
+      { role: "assistant", content: "Turn kedua" },
+    ]);
   });
 });
 
@@ -384,6 +417,260 @@ describe("BaileysConnection multi-bubble delivery", () => {
 
     const metrics = getAiMetrics(id);
     expect(metrics.counters.aiReplies).toBe(1);
+  });
+
+  test("cancels unsent bubbles on follow-up message and drains follow-up without needing a third message", async () => {
+    const { phone, session, internal, sent } = createConnectionFixture({
+      multiBubble: {
+        enabled: true,
+        targetBubbles: 3,
+        randomize: false,
+        delayMinMs: 300,
+        delayMaxMs: 300,
+        maxTotalDelayMs: 1000,
+      },
+    });
+    session.updateOptions({
+      routing: { batchIdleMs: 30, batchMaxWaitMs: 60, maxBatchMessages: 8 },
+      ai: {
+        ...session.getOptions().ai,
+        credentials: encryptSecret(serializeCredentials("sk-test", {})),
+      },
+    });
+
+    const recordedTurns: Array<{
+      texts: string[];
+      history: Array<{ role: string; content: string }>;
+    }> = [];
+    const secondTurnDone = Promise.withResolvers<void>();
+
+    // Record inbound/outbound messages into MemoryStore so buildHistory sees real delivered bubbles.
+    const msg1: WAMessage = {
+      key: { id: "m1", remoteJid: phone, fromMe: false },
+      message: { conversation: "Apakah tersedia?" },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+    };
+    const msg2: WAMessage = {
+      key: { id: "m2", remoteJid: phone, fromMe: false },
+      message: { conversation: "Maksud saya yang ukuran XL." },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 1,
+    };
+
+    const origSend = (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> })
+      .sendMessage;
+    (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage =
+      async (jid: string, content: { text?: string }, options?: { messageId?: string }) => {
+        const res = (await origSend(jid, content, options)) as WAMessage;
+        saveToStore(session, {
+          key: { id: res.key.id, remoteJid: jid, fromMe: true },
+          message: { conversation: content.text ?? "" },
+          messageTimestamp: Math.floor(Date.now() / 1000) + sent.length,
+        });
+        if (sent.length === 1) {
+          // Follow-up arrives right after bubble 1 is sent while turn 1 is still flushing.
+          saveToStore(session, msg2);
+          internal.aiRouter.enqueue(phone, ["Maksud saya yang ukuran XL."], msg2);
+        }
+        return res;
+      };
+
+    spyOn(internal, "generateAiReply").mockImplementation(async (input) => {
+      const history = internal.buildHistory(input.conversationId, input.texts);
+      recordedTurns.push({ texts: input.texts, history });
+      if (recordedTurns.length === 1) {
+        return {
+          ok: true,
+          text: "Bisa, Kak. <<<SPLIT>>> Untuk ukuran M ready. <<<SPLIT>>> Mau pesan?",
+        };
+      }
+      secondTurnDone.resolve();
+      return { ok: true, text: "Untuk ukuran XL juga ready, Kak." };
+    });
+
+    saveToStore(session, msg1);
+    internal.aiRouter.enqueue(phone, ["Apakah tersedia?"], msg1);
+
+    await secondTurnDone.promise;
+    // Allow turn 2 delivery to finish.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const sentTexts = sent.map((entry) => (entry.content as { text?: string }).text ?? "");
+    expect(sentTexts).toEqual(["Bisa, Kak.", "Untuk ukuran XL juga ready, Kak."]);
+    expect(sentTexts.some((t) => t.includes("ukuran M"))).toBe(false);
+
+    // Turn 2 saw only the delivered bubble ("Bisa, Kak."), never the cancelled size-M bubble.
+    expect(recordedTurns).toHaveLength(2);
+    expect(recordedTurns[1]?.texts).toEqual(["Maksud saya yang ukuran XL."]);
+    expect(recordedTurns[1]?.history.some((h) => h.content.includes("Bisa, Kak."))).toBe(true);
+    expect(recordedTurns[1]?.history.some((h) => h.content.includes("ukuran M"))).toBe(false);
+  });
+
+  test("does not cancel multi-bubble group reply on non-triggering group chatter", async () => {
+    const groupJid = "120363000000000001@g.us";
+    const { session, internal, sent } = createConnectionFixture({
+      multiBubble: {
+        enabled: true,
+        targetBubbles: 3,
+        randomize: false,
+        delayMinMs: 300,
+        delayMaxMs: 300,
+        maxTotalDelayMs: 1000,
+        allowInGroups: true,
+      },
+      onSend: (_jid, _content, _options, idx) => {
+        if (idx === 0) {
+          // Non-mentioned chatter in mention-only mode must NOT enter aiRouter or cancel bubbles.
+          void internal.handleMessagesUpsert({
+            type: "notify",
+            messages: [
+              {
+                key: {
+                  id: "chatter-1",
+                  remoteJid: groupJid,
+                  participant: "628222000111@s.whatsapp.net",
+                  fromMe: false,
+                },
+                message: { conversation: "btw nanti makan apa?" },
+                messageTimestamp: Math.floor(Date.now() / 1000),
+              },
+            ],
+          });
+        }
+      },
+    });
+    session.updateOptions({ groupReply: { mode: "mention" } });
+
+    await internal.deliverAiReply(
+      groupJid,
+      "Siap kak <<<SPLIT>>> Ini detailnya <<<SPLIT>>> Terima kasih",
+      inboundMsg(groupJid, "grp-msg-1"),
+    );
+
+    expect(sent).toHaveLength(3);
+  });
+
+  test("locks split plan per turn so randomization replay cannot duplicate parts, and never replays uncertain failures", async () => {
+    const { phone, internal, sent } = createConnectionFixture({
+      multiBubble: {
+        enabled: true,
+        targetBubbles: 3,
+        randomize: true,
+        delayMinMs: 300,
+        delayMaxMs: 300,
+        maxTotalDelayMs: 1000,
+      },
+    });
+    const text = "Bagian A <<<SPLIT>>> Bagian B <<<SPLIT>>> Bagian C";
+    const msg = inboundMsg(phone, "stable-plan-1");
+
+    // rng=0.05 produces 2 bubbles [A, B\n\nC] (or 1 bubble depending on weights).
+    // Even if re-called with rng=0.95 (which would roll 3 bubbles), the locked plan prevents re-splitting or resending.
+    await internal.deliverAiReply(phone, text, msg, () => 0.05);
+    const firstCount = sent.length;
+    expect(firstCount).toBeGreaterThanOrEqual(1);
+    expect(firstCount).toBeLessThanOrEqual(3);
+
+    await internal.deliverAiReply(phone, text, msg, () => 0.95);
+    expect(sent).toHaveLength(firstCount);
+
+    // Uncertain transport failure must mark the turn closed and refuse blind replay.
+    const uncertain = createConnectionFixture();
+    let attempts = 0;
+    (
+      uncertain.internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> }
+    ).sendMessage = async () => {
+      attempts += 1;
+      throw new Error("socket timeout");
+    };
+    const uncertainMsg = inboundMsg(uncertain.phone, "uncertain-1");
+    await expect(
+      uncertain.internal.deliverAiReply(uncertain.phone, "Satu <<<SPLIT>>> Dua", uncertainMsg),
+    ).rejects.toThrow("socket timeout");
+    expect(attempts).toBe(1);
+
+    await uncertain.internal.deliverAiReply(uncertain.phone, "Satu <<<SPLIT>>> Dua", uncertainMsg);
+    expect(attempts).toBe(1);
+  });
+
+  test("records only delivered bubbles into aiMemory", async () => {
+    const savedMemoryEnabled = config.aiMemory.enabled;
+    config.aiMemory.enabled = true;
+    cleanups.push(() => {
+      config.aiMemory.enabled = savedMemoryEnabled;
+    });
+
+    const holder: { id: string } = { id: "" };
+    const { id, phone, internal, sent } = createConnectionFixture({
+      onSend: (_jid, _content, _options, idx) => {
+        if (idx === 0) setTakeover(holder.id, phone, Date.now() + 60_000, "agent");
+      },
+    });
+    holder.id = id;
+    cleanups.push(() => {
+      rmSync(join(process.cwd(), config.aiMemory.dir, id), { recursive: true, force: true });
+    });
+
+    await internal.deliverAiReply(
+      phone,
+      "Bubble terkirim <<<SPLIT>>> Bubble batal 2 <<<SPLIT>>> Bubble batal 3",
+      inboundMsg(phone, "mem-msg-1"),
+    );
+    expect(sent).toHaveLength(1);
+
+    const sessionMemDir = join(process.cwd(), config.aiMemory.dir, id);
+    expect(existsSync(sessionMemDir)).toBe(true);
+    const { readdirSync } = await import("node:fs");
+    const files = readdirSync(sessionMemDir).filter((f) => f.endsWith(".jsonl"));
+    expect(files.length).toBeGreaterThan(0);
+    const content = files.map((f) => readFileSync(join(sessionMemDir, f), "utf8")).join("\n");
+    expect(content).toContain("Bubble terkirim");
+    expect(content).not.toContain("Bubble batal 2");
+    expect(content).not.toContain("Bubble batal 3");
+  });
+
+  test("buildHistory coalesces bubbles from one AI turn while keeping non-AI fromMe separate", async () => {
+    const { phone, session, internal } = createConnectionFixture({
+      multiBubble: {
+        enabled: true,
+        targetBubbles: 2,
+        randomize: false,
+        delayMinMs: 300,
+        delayMaxMs: 300,
+        maxTotalDelayMs: 1000,
+      },
+    });
+    const baseTs = Math.floor(Date.now() / 1000) - 20;
+    const origSend = (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> })
+      .sendMessage;
+    let idx = 0;
+    (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage =
+      async (jid: string, content: { text?: string }, options?: { messageId?: string }) => {
+        const res = (await origSend(jid, content, options)) as WAMessage;
+        saveToStore(session, {
+          key: { id: res.key.id, remoteJid: jid, fromMe: true },
+          message: { conversation: content.text ?? "" },
+          messageTimestamp: baseTs + idx++,
+        });
+        return res;
+      };
+
+    await internal.deliverAiReply(
+      phone,
+      "Bagian satu <<<SPLIT>>> Bagian dua",
+      inboundMsg(phone, "hist-turn-1"),
+    );
+    // Add a manual staff message right after (no AI turnId)
+    saveToStore(session, {
+      key: { id: "staff-1", remoteJid: phone, fromMe: true },
+      message: { conversation: "Pesan manual staf" },
+      messageTimestamp: baseTs + idx++,
+    });
+
+    const history = internal.buildHistory(phone, []);
+    expect(history).toEqual([
+      { role: "assistant", content: "Bagian satu\n\nBagian dua" },
+      { role: "assistant", content: "Pesan manual staf" },
+    ]);
   });
 });
 

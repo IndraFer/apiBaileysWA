@@ -1,4 +1,5 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { setTimeout as sleepWithSignal } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import makeWASocket, {
   type AnyMessageContent,
@@ -307,11 +308,26 @@ export class BaileysConnection {
   /** Periodic group digest sweep; only runs when the session enables it. */
   private digestTimer: ReturnType<typeof setInterval> | null = null;
   private handoverTimer: ReturnType<typeof setInterval> | null = null;
-  /** Per-bubble idempotency keys (`ai_auto_<conv>_<msg>_p<n>`). */
-  private readonly sentBubbleParts = new LRUCache<string, true>({
+  /** Locked split plans and per-part delivery state per AI turn (`ai_auto_<conv>_<msg>`). */
+  private readonly bubbleTurnPlans = new LRUCache<
+    string,
+    {
+      turnId: string;
+      bubbles: string[];
+      parts: Map<number, "sent" | "uncertain">;
+      closed: boolean;
+    }
+  >({
     max: 2000,
     ttl: 15 * 60 * 1000,
   });
+  /** Maps sent WhatsApp message ID -> AI turn ID for exact history coalescing. */
+  private readonly aiBubbleTurnByMessageId = new LRUCache<string, string>({
+    max: 4000,
+    ttl: 12 * 60 * 60 * 1000,
+  });
+  /** Active inter-bubble delay abort controllers, keyed by room JID / alias. */
+  private readonly activeDeliveryAborts = new Map<string, Set<AbortController>>();
 
   constructor(sessionId: string, options: SessionOptions) {
     this.sessionId = sessionId;
@@ -324,6 +340,9 @@ export class BaileysConnection {
       generateReply: (input) => this.generateCurrentAiReply(input),
       deliver: async (conversationId, text, lastMessage) => {
         await this.deliverAiReply(conversationId, text, lastMessage);
+      },
+      onFollowUp: (conversationId) => {
+        this.abortActiveDelivery([conversationId]);
       },
       onFailure: async (conversationId, lastMessage) => {
         // Groups are AI-only unless the operator explicitly opted into the
@@ -1725,19 +1744,8 @@ export class BaileysConnection {
       result.toolsUsed.length > 0 ? result.toolsUsed.join(",") : "none",
     );
 
-    if (memoryScope && result.text) {
-      const memoryText = stripBubbleMarkers(result.text);
-      if (memoryText) {
-        await appendMessage(this.sessionId, memoryScope, {
-          id: `${Date.now()}-assistant`,
-          role: "assistant",
-          text: memoryText,
-          ts: Date.now(),
-        }).catch(() => undefined);
-        observeConversation(this.sessionId, memoryScope, ai, ai.memory.model || undefined);
-      }
-    }
-
+    // Memory is recorded in `deliverAiReply` after transport delivery so only
+    // bubbles that actually reached the customer enter long-term memory.
     return { ok: true, text: result.text };
   }
 
@@ -1902,6 +1910,7 @@ export class BaileysConnection {
         text: extractMessageText(m) ?? "",
         fromMe: Boolean(m.key.fromMe),
         timestamp: toNumber(m.messageTimestamp || 0) * 1000,
+        turnId: m.key.id ? this.aiBubbleTurnByMessageId.get(m.key.id) : undefined,
       }))
       .filter((entry) => entry.text.length > 0);
 
@@ -1986,7 +1995,21 @@ export class BaileysConnection {
     );
   }
 
+  private abortActiveDelivery(jids: string[]): void {
+    const seen = new Set<AbortController>();
+    for (const jid of new Set(jids.flatMap((entry) => this.takeoverRoomJids(entry)))) {
+      const controllers = this.activeDeliveryAborts.get(jid);
+      if (!controllers) continue;
+      for (const controller of controllers) {
+        if (seen.has(controller)) continue;
+        seen.add(controller);
+        controller.abort();
+      }
+    }
+  }
+
   private pauseAutomation(jids: string[], until: number, reason: string): void {
+    this.abortActiveDelivery(jids);
     for (const jid of new Set(jids.flatMap((jid) => this.takeoverRoomJids(jid)))) {
       // Expiry or an early release must not revive a superseded model result.
       this.activeAiTurns.get(jid)?.();
@@ -2213,15 +2236,15 @@ export class BaileysConnection {
     });
   }
 
-  private async sendAutomaticReply(
+  private async sendAutomaticReplyResult(
     receiver: string,
     text: string,
     quoted: WAMessage,
     startedAt?: number,
     options?: { quote?: boolean; simulateTyping?: boolean },
-  ) {
+  ): Promise<WAMessage | null> {
     try {
-      await this.sendAutomaticMessage(
+      const sent = await this.sendAutomaticMessage(
         receiver,
         { text },
         {
@@ -2231,37 +2254,73 @@ export class BaileysConnection {
           simulateTyping: options?.simulateTyping,
         },
       );
-      return true;
+      return sent ?? null;
     } catch (error) {
-      if (error instanceof HumanTakeoverError) return false;
+      if (error instanceof HumanTakeoverError) return null;
       throw error;
     }
   }
 
+  private async sendAutomaticReply(
+    receiver: string,
+    text: string,
+    quoted: WAMessage,
+    startedAt?: number,
+    options?: { quote?: boolean; simulateTyping?: boolean },
+  ) {
+    return Boolean(await this.sendAutomaticReplyResult(receiver, text, quoted, startedAt, options));
+  }
+
   /**
-   * Deliver an AI reply as 1..N humanized bubbles with per-bubble idempotency,
-   * mid-delivery human takeover re-checks, and a capped total inter-bubble delay.
+   * Deliver an AI reply as 1..N humanized bubbles with:
+   * - a locked split plan per turn (stable dedup even with randomization),
+   * - mid-delivery cancellation on follow-up queued messages, takeover, or disconnect,
+   * - no automatic replay after uncertain transport failures,
+   * - memory recording strictly limited to bubbles accepted by the transport.
    */
   private async deliverAiReply(
     conversationId: string,
     text: string,
     lastMessage: WAMessage,
+    rng?: () => number,
   ): Promise<void> {
     const ai = resolveAiConfig(this.options.ai);
     const isGroup = conversationId.endsWith("@g.us");
-    const bubbles = splitReplyIntoBubbles(text, ai.multiBubble, { isGroup });
-    if (bubbles.length === 0) return;
-
     const msgId = lastMessage.key.id || "";
+    const planKey = msgId ? `ai_auto_${conversationId}_${msgId}` : null;
+
+    let plan = planKey ? this.bubbleTurnPlans.get(planKey) : undefined;
+    if (plan) {
+      if (plan.closed || Array.from(plan.parts.values()).includes("uncertain")) {
+        return;
+      }
+    } else {
+      const bubbles = splitReplyIntoBubbles(text, ai.multiBubble, { isGroup, rng });
+      if (bubbles.length === 0) return;
+      plan = {
+        turnId: msgId || `turn_${Date.now()}_${randomUUID()}`,
+        bubbles,
+        parts: new Map(),
+        closed: false,
+      };
+      if (planKey) this.bubbleTurnPlans.set(planKey, plan);
+    }
+
     const startedAt = Date.now();
-    const checkJids = lastMessage.key.remoteJidAlt
-      ? [conversationId, lastMessage.key.remoteJidAlt]
-      : [conversationId];
+    const checkJids = Array.from(
+      new Set(
+        lastMessage.key.remoteJidAlt
+          ? [conversationId, lastMessage.key.remoteJidAlt, ...this.takeoverRoomJids(conversationId)]
+          : [conversationId, ...this.takeoverRoomJids(conversationId)],
+      ),
+    );
     const shouldSimulateTyping = this.options.simulateTyping ?? config.simulation.typingBeforeSend;
 
     const canContinueBubble = (): boolean => {
       if (!this.isConnected) return false;
-      if (checkJids.some((jid) => this.aiRouter.isPaused(jid))) return false;
+      if (checkJids.some((jid) => this.aiRouter.isPaused(jid) || this.aiRouter.hasPending(jid))) {
+        return false;
+      }
       try {
         this.assertAutomationAllowed(...checkJids);
       } catch (error) {
@@ -2273,80 +2332,162 @@ export class BaileysConnection {
       return true;
     };
 
+    const abort = new AbortController();
+    for (const jid of checkJids) {
+      let set = this.activeDeliveryAborts.get(jid);
+      if (!set) {
+        set = new Set();
+        this.activeDeliveryAborts.set(jid, set);
+      }
+      set.add(abort);
+    }
+
+    const deliveredBubbles: string[] = [];
     let remainingDelayBudgetMs = ai.multiBubble.maxTotalDelayMs;
 
-    for (let i = 0; i < bubbles.length; i += 1) {
-      const partKey = msgId ? `ai_auto_${conversationId}_${msgId}_p${i + 1}` : null;
-      if (partKey && this.sentBubbleParts.has(partKey)) continue;
-
-      if (!canContinueBubble()) {
-        logger.debug(
-          "[%s] Stopping multi-bubble reply to %s before part %d/%d: takeover or disconnect",
-          this.sessionId,
-          conversationId,
-          i + 1,
-          bubbles.length,
-        );
-        break;
-      }
-
-      if (i > 0) {
-        const drawnMs = distributedDelay(
-          config.humanize.delayDistribution,
-          ai.multiBubble.delayMinMs,
-          ai.multiBubble.delayMaxMs,
-        );
-        const waitMs = Math.max(0, Math.min(Math.round(drawnMs), remainingDelayBudgetMs));
-        remainingDelayBudgetMs -= waitMs;
-
-        if (waitMs > 0) {
-          if (shouldSimulateTyping) {
-            try {
-              await this.sendPresenceUpdate("composing", conversationId, { internalTyping: true });
-              await delay(waitMs);
-              await this.sendPresenceUpdate("paused", conversationId);
-            } catch (err) {
-              logger.debug(
-                "[%s] Multi-bubble typing indicator skipped: %s",
-                this.sessionId,
-                errorToString(err),
-              );
-            }
-          } else {
-            await delay(waitMs);
-          }
+    try {
+      for (let i = 0; i < plan.bubbles.length; i += 1) {
+        const partState = plan.parts.get(i);
+        if (partState === "uncertain") {
+          plan.closed = true;
+          break;
         }
+        if (partState === "sent") continue;
 
         if (!canContinueBubble()) {
+          plan.closed = true;
           logger.debug(
-            "[%s] Stopping multi-bubble reply to %s after delay before part %d/%d: takeover or disconnect",
+            "[%s] Stopping multi-bubble reply to %s before part %d/%d: follow-up, takeover, or disconnect",
             this.sessionId,
             conversationId,
             i + 1,
-            bubbles.length,
+            plan.bubbles.length,
           );
           break;
         }
+
+        if (i > 0) {
+          const drawnMs = distributedDelay(
+            config.humanize.delayDistribution,
+            ai.multiBubble.delayMinMs,
+            ai.multiBubble.delayMaxMs,
+          );
+          const waitMs = Math.max(0, Math.min(Math.round(drawnMs), remainingDelayBudgetMs));
+          remainingDelayBudgetMs -= waitMs;
+
+          if (waitMs > 0) {
+            if (shouldSimulateTyping) {
+              try {
+                await this.sendPresenceUpdate("composing", conversationId, {
+                  internalTyping: true,
+                });
+                await sleepWithSignal(waitMs, undefined, { signal: abort.signal }).catch(
+                  () => undefined,
+                );
+              } catch (err) {
+                logger.debug(
+                  "[%s] Multi-bubble typing indicator skipped: %s",
+                  this.sessionId,
+                  errorToString(err),
+                );
+              } finally {
+                await this.sendPresenceUpdate("paused", conversationId).catch(() => undefined);
+              }
+            } else {
+              await sleepWithSignal(waitMs, undefined, { signal: abort.signal }).catch(
+                () => undefined,
+              );
+            }
+          }
+
+          if (!canContinueBubble()) {
+            plan.closed = true;
+            logger.debug(
+              "[%s] Stopping multi-bubble reply to %s after delay before part %d/%d: follow-up, takeover, or disconnect",
+              this.sessionId,
+              conversationId,
+              i + 1,
+              plan.bubbles.length,
+            );
+            break;
+          }
+        }
+
+        let sentMsg: WAMessage | null;
+        try {
+          sentMsg =
+            i === 0
+              ? await this.sendAutomaticReplyResult(
+                  conversationId,
+                  plan.bubbles[i],
+                  lastMessage,
+                  startedAt,
+                )
+              : await this.sendAutomaticReplyResult(
+                  conversationId,
+                  plan.bubbles[i],
+                  lastMessage,
+                  startedAt,
+                  {
+                    quote: false,
+                    simulateTyping: false,
+                  },
+                );
+        } catch (error) {
+          plan.parts.set(i, "uncertain");
+          plan.closed = true;
+          throw error;
+        }
+
+        if (!sentMsg) {
+          plan.closed = true;
+          logger.debug(
+            "[%s] Stopping multi-bubble reply to %s after part %d/%d: superseded by human",
+            this.sessionId,
+            conversationId,
+            i + 1,
+            plan.bubbles.length,
+          );
+          break;
+        }
+
+        plan.parts.set(i, "sent");
+        deliveredBubbles.push(plan.bubbles[i]);
+        if (sentMsg.key?.id) {
+          this.aiBubbleTurnByMessageId.set(sentMsg.key.id, plan.turnId);
+        }
+      }
+    } finally {
+      for (const jid of checkJids) {
+        const set = this.activeDeliveryAborts.get(jid);
+        if (!set) continue;
+        set.delete(abort);
+        if (set.size === 0) this.activeDeliveryAborts.delete(jid);
       }
 
-      const sent =
-        i === 0
-          ? await this.sendAutomaticReply(conversationId, bubbles[i], lastMessage, startedAt)
-          : await this.sendAutomaticReply(conversationId, bubbles[i], lastMessage, startedAt, {
-              quote: false,
-              simulateTyping: false,
-            });
-      if (!sent) {
-        logger.debug(
-          "[%s] Stopping multi-bubble reply to %s after part %d/%d: superseded by human",
-          this.sessionId,
-          conversationId,
-          i + 1,
-          bubbles.length,
-        );
-        break;
+      if (
+        plan.bubbles.length > 0 &&
+        plan.bubbles.every((_, idx) => plan.parts.get(idx) === "sent")
+      ) {
+        plan.closed = true;
       }
-      if (partKey) this.sentBubbleParts.set(partKey, true);
+
+      if (deliveredBubbles.length > 0) {
+        const deliveredText = stripBubbleMarkers(deliveredBubbles.join("\n\n"));
+        const memoryScope = this.memoryScopeFor(
+          conversationId,
+          lastMessage.key.participant ?? undefined,
+        );
+        if (memoryScope && deliveredText) {
+          await appendMessage(this.sessionId, memoryScope, {
+            id: `${Date.now()}-assistant`,
+            role: "assistant",
+            text: deliveredText,
+            ts: Date.now(),
+          }).catch(() => undefined);
+          observeConversation(this.sessionId, memoryScope, ai, ai.memory.model || undefined);
+        }
+      }
     }
   }
 
@@ -2835,6 +2976,10 @@ export class BaileysConnection {
     await Promise.allSettled(this.authWrites);
     await this.store.destroy();
     this.aiRouter.dispose();
+    for (const controllers of this.activeDeliveryAborts.values()) {
+      for (const controller of controllers) controller.abort();
+    }
+    this.activeDeliveryAborts.clear();
     for (const stop of this.activeAiTurns.values()) stop();
     this.activeAiTurns.clear();
     this.options.onConnectionClose?.();

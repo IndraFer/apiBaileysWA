@@ -48,6 +48,8 @@ export interface ConversationRouterOptions {
   deliver: (conversationId: string, text: string, lastMessage: WAMessage) => Promise<void>;
   /** Called when generation fails, so the caller can send the static fallback. */
   onFailure?: (conversationId: string, lastMessage: WAMessage) => Promise<void>;
+  /** Called when a follow-up message enters the queue while a turn is flushing. */
+  onFollowUp?: (conversationId: string) => void;
   logger: RouterLogger;
 }
 
@@ -56,6 +58,7 @@ interface ConversationState {
   media: WAMessage[];
   lastMessage: WAMessage | null;
   firstAt: number;
+  lastEnqueuedAt: number;
   /** Idle window drawn for the current batch, so the gap is not always the same. */
   idleMs: number;
   pausedUntil: number;
@@ -64,6 +67,7 @@ interface ConversationState {
   timer: ReturnType<typeof setTimeout> | null;
   epoch: number;
   flushing: boolean;
+  flushDue: boolean;
 }
 
 /**
@@ -112,6 +116,7 @@ export class ConversationRouter {
     state.texts.push(...texts);
     state.media.push(...media);
     state.lastMessage = lastMessage;
+    state.lastEnqueuedAt = now;
     if (state.firstAt === 0) {
       state.firstAt = now;
       state.idleMs = humanIdleMs(routing.batchIdleMs);
@@ -121,6 +126,10 @@ export class ConversationRouter {
     }
     if (state.media.length > 2) {
       state.media = state.media.slice(-2);
+    }
+
+    if (state.flushing) {
+      this.options.onFollowUp?.(conversationId);
     }
 
     if (state.pausedUntil > now) {
@@ -134,7 +143,15 @@ export class ConversationRouter {
     this.arm(conversationId, Math.min(idleTarget, hardTarget));
 
     if (state.texts.length >= routing.maxBatchMessages) {
-      this.flush(conversationId);
+      if (state.flushing) {
+        if (state.timer) {
+          clearTimeout(state.timer);
+          state.timer = null;
+        }
+        state.flushDue = true;
+      } else {
+        void this.flush(conversationId);
+      }
     }
   }
 
@@ -175,6 +192,8 @@ export class ConversationRouter {
     state.texts = [];
     state.media = [];
     state.firstAt = 0;
+    state.lastEnqueuedAt = 0;
+    state.flushDue = false;
     state.epoch += 1;
     if (state.timer) {
       clearTimeout(state.timer);
@@ -192,6 +211,12 @@ export class ConversationRouter {
   isMuted(conversationId: string): boolean {
     const state = this.conversations.get(conversationId);
     return Boolean(state && state.mutedUntil > Date.now());
+  }
+
+  /** True when follow-up inbound messages are queued waiting to be flushed. */
+  hasPending(conversationId: string): boolean {
+    const state = this.conversations.get(conversationId);
+    return Boolean(state && state.texts.length > 0);
   }
 
   /** Conversations with queued texts waiting for the debounce to flush. */
@@ -243,6 +268,8 @@ export class ConversationRouter {
     state.media = [];
     state.lastMessage = null;
     state.firstAt = 0;
+    state.lastEnqueuedAt = 0;
+    state.flushDue = false;
     state.epoch += 1;
     const expiresAt = Math.max(state.pausedUntil, state.mutedUntil);
     if (expiresAt > Date.now()) this.arm(conversationId, expiresAt);
@@ -255,6 +282,8 @@ export class ConversationRouter {
       state.timer = null;
       state.texts = [];
       state.media = [];
+      state.lastEnqueuedAt = 0;
+      state.flushDue = false;
     }
     this.conversations.clear();
   }
@@ -267,12 +296,14 @@ export class ConversationRouter {
       media: [],
       lastMessage: null,
       firstAt: 0,
+      lastEnqueuedAt: 0,
       idleMs: 0,
       pausedUntil: 0,
       mutedUntil: 0,
       timer: null,
       epoch: 0,
       flushing: false,
+      flushDue: false,
     };
     this.conversations.set(conversationId, created);
     return created;
@@ -285,6 +316,7 @@ export class ConversationRouter {
     const epoch = state.epoch;
     const delay = Math.max(0, at - Date.now());
     state.timer = setTimeout(() => {
+      state.timer = null;
       if (epoch !== state.epoch) return; // stale timer
       const routing = this.options.getRouting();
       const now = Date.now();
@@ -296,6 +328,10 @@ export class ConversationRouter {
       if (state.firstAt > 0 && now < state.firstAt + idleWindow) {
         // A message arrived after the timer was armed: wait for the idle gap.
         this.arm(conversationId, state.firstAt + idleWindow);
+        return;
+      }
+      if (state.flushing) {
+        state.flushDue = true;
         return;
       }
       void this.flush(conversationId);
@@ -342,7 +378,9 @@ export class ConversationRouter {
     state.texts = [];
     state.media = [];
     state.firstAt = 0;
+    state.lastEnqueuedAt = 0;
     state.idleMs = 0;
+    state.flushDue = false;
 
     try {
       const result = await this.options.generateReply({
@@ -396,8 +434,26 @@ export class ConversationRouter {
       );
     } finally {
       state.flushing = false;
-      if (state.texts.length === 0 && Math.max(state.pausedUntil, state.mutedUntil) <= Date.now()) {
+      if (state.texts.length > 0) {
+        const now = Date.now();
+        if (state.pausedUntil > now) {
+          this.arm(conversationId, state.pausedUntil);
+        } else if (state.flushDue || !state.timer) {
+          state.flushDue = false;
+          const routing = this.options.getRouting();
+          const idleWindow = state.idleMs || routing.batchIdleMs;
+          const idleTarget = (state.lastEnqueuedAt || state.firstAt || now) + idleWindow;
+          const hardTarget = (state.firstAt || now) + routing.batchMaxWaitMs;
+          const target = Math.min(idleTarget, hardTarget);
+          if (now >= target || state.texts.length >= routing.maxBatchMessages) {
+            void this.flush(conversationId);
+          } else {
+            this.arm(conversationId, target);
+          }
+        }
+      } else if (Math.max(state.pausedUntil, state.mutedUntil) <= Date.now()) {
         if (state.timer) clearTimeout(state.timer);
+        state.timer = null;
         this.conversations.delete(conversationId);
       }
     }
