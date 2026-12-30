@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.3.2] - 2026-12-30
+
+### Fixed
+
+- cancel stale bubbles before socket send
+
 ## [4.3.1] - 2026-12-30
 
 ### Fixed
