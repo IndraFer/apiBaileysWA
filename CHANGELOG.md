@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.3.1] - 2026-12-30
+
+### Fixed
+
+- drain follow-up queue, lock multi-bubble turn plans, and record delivered memory only
+
 ## [4.3.0] - 2026-12-30
 
 ### Added
