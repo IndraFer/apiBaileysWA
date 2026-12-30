@@ -2605,6 +2605,7 @@ export class BaileysConnection {
           }
           // Subscribe to presence & send "composing" indicator
           await this.safeSocket().presenceSubscribe(receiver);
+          checkAutomaticSend();
           await this.sendPresenceUpdate("composing", receiver, { internalTyping: true });
 
           logger.debug("[%s] Simulating typing for %dms to %s", this.sessionId, delayMs, receiver);

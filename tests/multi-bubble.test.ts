@@ -707,6 +707,33 @@ describe("BaileysConnection multi-bubble delivery", () => {
     ]);
   });
 
+  test("skips composing when a follow-up queues during presence subscription", async () => {
+    const { thinkMinMs, typingProportional } = config.humanize;
+    const { typingDelayMinMs, typingDelayMaxMs } = config.simulation;
+    Object.assign(config.humanize, { thinkMinMs: 0, typingProportional: false });
+    Object.assign(config.simulation, { typingDelayMinMs: 20, typingDelayMaxMs: 20 });
+    cleanups.push(() => {
+      Object.assign(config.humanize, { thinkMinMs, typingProportional });
+      Object.assign(config.simulation, { typingDelayMinMs, typingDelayMaxMs });
+    });
+    const { phone, internal, sent, presences } = createConnectionFixture({ simulateTyping: true });
+    const subscribed = Promise.withResolvers<void>();
+    const resumeSubscription = Promise.withResolvers<void>();
+    internal.socket.presenceSubscribe = () => {
+      subscribed.resolve();
+      return resumeSubscription.promise;
+    };
+
+    const delivery = internal.deliverAiReply(phone, "Old answer", inboundMsg(phone, "subscribe-m1"));
+    await subscribed.promise;
+    internal.aiRouter.enqueue(phone, ["Correction"], inboundMsg(phone, "subscribe-m2"));
+    resumeSubscription.resolve();
+    await delivery;
+
+    expect(sent).toHaveLength(0);
+    expect(presences).toEqual([]);
+  });
+
   test("does not cancel multi-bubble group reply on non-triggering group chatter", async () => {
     const groupJid = "120363000000000001@g.us";
     const { session, internal, sent } = createConnectionFixture({
