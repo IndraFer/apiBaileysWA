@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ResolvedAiConfig } from "@/services/aiAgent";
+import { resolveMultiBubbleConfig } from "@/services/bubbleSplitter";
 import { generateAgentReply } from "@/services/aiAgent";
 import {
   buildSendMessageGuidance,
@@ -138,6 +139,7 @@ describe("generateAgentReply runtime integration", () => {
         maxPerHour: 5,
       },
       vision: { enabled: false, model: "" },
+      multiBubble: resolveMultiBubbleConfig(),
     };
 
     const result = await generateAgentReply({

@@ -205,6 +205,26 @@ export interface AiVisionConfig {
   model?: string;
 }
 
+/** Opt-in humanized multi-bubble auto-reply settings. */
+export interface AiMultiBubbleConfig {
+  /** Opt-in humanized multi-bubble replies (default false). */
+  enabled?: boolean;
+  /** Approximate target bubbles (~X) for multi-part replies (2..6, default 3). */
+  targetBubbles?: number;
+  /** Randomize effective bubble count per turn around ~X (default true). */
+  randomize?: boolean;
+  /** Min delay between bubbles in ms (default 1000). */
+  delayMinMs?: number;
+  /** Max delay between bubbles in ms (default 3000). */
+  delayMaxMs?: number;
+  /** Cap for total inter-bubble delay in one turn in ms (default 10000). */
+  maxTotalDelayMs?: number;
+  /** Min characters before fallback paragraph split applies (default 240). */
+  fallbackMinChars?: number;
+  /** Allow multi-bubble replies in group chats (@g.us). Default false. */
+  allowInGroups?: boolean;
+}
+
 export interface AiAgentConfig {
   enabled?: boolean;
   /**
@@ -250,6 +270,8 @@ export interface AiAgentConfig {
   webSearch?: AiWebSearchConfig;
   /** Optional image understanding (default off). */
   vision?: AiVisionConfig;
+  /** Optional humanized multi-bubble replies (default off). */
+  multiBubble?: AiMultiBubbleConfig;
   /** Optional OTP/verification auto-reply filter (default off). */
   otpFilter?: OtpFilterConfig;
 }

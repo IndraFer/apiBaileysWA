@@ -179,6 +179,19 @@ export const aiWebSearchSchema = z
   })
   .strict();
 
+export const aiMultiBubbleSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    targetBubbles: z.number().int().min(2).max(6).optional(),
+    randomize: z.boolean().optional(),
+    delayMinMs: z.number().int().min(300).max(8000).optional(),
+    delayMaxMs: z.number().int().min(300).max(8000).optional(),
+    maxTotalDelayMs: z.number().int().min(1000).max(15000).optional(),
+    fallbackMinChars: z.number().int().min(80).max(2000).optional(),
+    allowInGroups: z.boolean().optional(),
+  })
+  .strict();
+
 export const otpFilterSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -218,6 +231,7 @@ export const aiConfigSchema = z
     memory: aiMemorySettingsSchema.optional(),
     webSearch: aiWebSearchSchema.optional(),
     vision: aiVisionSchema.optional(),
+    multiBubble: aiMultiBubbleSchema.optional(),
     otpFilter: otpFilterSchema.optional(),
   })
   .strict();

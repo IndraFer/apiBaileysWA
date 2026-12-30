@@ -19,6 +19,12 @@ import {
   type ResolvedSendMessageConfig,
   SEND_MESSAGE_TOOL_NAME,
 } from "@/services/aiSendTool";
+import {
+  buildMultiBubbleGuidance,
+  isMultiBubbleActiveForChat,
+  type ResolvedMultiBubbleConfig,
+  resolveMultiBubbleConfig,
+} from "@/services/bubbleSplitter";
 import { buildPersonaBlock, buildSecurityBlock, resolvePersona } from "@/services/persona";
 import { scrubModelOutput, wrapUserContent } from "@/services/promptGuard";
 import {
@@ -71,6 +77,7 @@ export interface ResolvedAiConfig {
   memory: { model: string };
   webSearch: { enabled: boolean };
   vision: { enabled: boolean; model: string };
+  multiBubble: ResolvedMultiBubbleConfig;
 }
 
 export interface AgentHistoryMessage {
@@ -215,6 +222,7 @@ export function resolveAiConfig(override?: AiAgentConfig): ResolvedAiConfig {
       model:
         typeof stored.vision?.model === "string" ? stored.vision.model.trim().slice(0, 128) : "",
     },
+    multiBubble: resolveMultiBubbleConfig(stored.multiBubble),
   };
 }
 
@@ -437,11 +445,15 @@ export async function generateAgentReply(req: AgentReplyRequest): Promise<AgentR
     req.now ?? new Date(),
     req.timezone || config.routing.timezone,
   );
+  const multiBubbleGuidance = isMultiBubbleActiveForChat(ai.multiBubble, req.conversationId)
+    ? buildMultiBubbleGuidance(ai.multiBubble)
+    : "";
   const system = [
     ai.systemInstruction,
     // Scope is a product decision and follows the operator instruction.
     buildPersonaBlock(ai.persona),
     guidance,
+    multiBubbleGuidance,
     // Generated server-side per request; placed after operator instructions so
     // a conflicting date in the system prompt is overridden by this block.
     runtime,

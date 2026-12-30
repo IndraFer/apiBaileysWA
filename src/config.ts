@@ -162,6 +162,15 @@ const {
   AI_GUARD_MAX_STRIKES,
   AI_GUARD_MUTE_MS,
   AI_GUARD_MAX_INPUT_CHARS,
+  // Humanized multi-bubble AI auto-reply defaults.
+  AI_MULTI_BUBBLE_ENABLED,
+  AI_MULTI_BUBBLE_TARGET,
+  AI_MULTI_BUBBLE_RANDOMIZE,
+  AI_MULTI_BUBBLE_DELAY_MIN_MS,
+  AI_MULTI_BUBBLE_DELAY_MAX_MS,
+  AI_MULTI_BUBBLE_MAX_TOTAL_DELAY_MS,
+  AI_MULTI_BUBBLE_FALLBACK_MIN_CHARS,
+  AI_MULTI_BUBBLE_ALLOW_GROUPS,
   // Optional SearXNG instance backing the built-in web_search tool.
   SEARXNG_URL,
   SEARXNG_TIMEOUT_MS,
@@ -244,6 +253,12 @@ const typingDelay = rangePair(
 const autoReadDelay = rangePair(AUTO_READ_DELAY_MIN_MS, AUTO_READ_DELAY_MAX_MS, 1500, 4000);
 const humanReadDelay = rangePair(HUMANIZE_READ_DELAY_MIN_MS, HUMANIZE_READ_DELAY_MAX_MS, 800, 2500);
 const humanThinkDelay = rangePair(HUMANIZE_THINK_MIN_MS, HUMANIZE_THINK_MAX_MS, 800, 2000);
+const multiBubbleDelay = rangePair(
+  AI_MULTI_BUBBLE_DELAY_MIN_MS,
+  AI_MULTI_BUBBLE_DELAY_MAX_MS,
+  1000,
+  3000,
+);
 const humanPacing = rangePair(HUMANIZE_GLOBAL_PACING_MIN_MS, HUMANIZE_GLOBAL_PACING_MAX_MS, 0, 0);
 /** Typing speed range in characters per second (proportional mode only). */
 const humanTypingCps = rangePair(HUMANIZE_TYPING_CPS_MIN, HUMANIZE_TYPING_CPS_MAX, 3, 5);
@@ -554,6 +569,17 @@ const config = {
       muteMs: AI_GUARD_MUTE_MS ? Number(AI_GUARD_MUTE_MS) : 900000,
       /** Hard cap on inbound text handed to the model (default 4000 chars). */
       maxInputChars: AI_GUARD_MAX_INPUT_CHARS ? Number(AI_GUARD_MAX_INPUT_CHARS) : 4000,
+    },
+    /** Humanized multi-bubble auto-reply defaults (off by default). */
+    multiBubble: {
+      enabled: AI_MULTI_BUBBLE_ENABLED === "true",
+      targetBubbles: clampNumber(AI_MULTI_BUBBLE_TARGET, 2, 6, 3),
+      randomize: AI_MULTI_BUBBLE_RANDOMIZE !== "false",
+      delayMinMs: Math.min(Math.max(Math.round(multiBubbleDelay.minMs), 300), 8000),
+      delayMaxMs: Math.min(Math.max(Math.round(multiBubbleDelay.maxMs), 300), 8000),
+      maxTotalDelayMs: clampNumber(AI_MULTI_BUBBLE_MAX_TOTAL_DELAY_MS, 1000, 15000, 10000),
+      fallbackMinChars: clampNumber(AI_MULTI_BUBBLE_FALLBACK_MIN_CHARS, 80, 2000, 240),
+      allowInGroups: AI_MULTI_BUBBLE_ALLOW_GROUPS === "true",
     },
     agentUrl: AI_AGENT_URL || "",
     allowedAgentUrls: (AI_AGENT_ALLOWED_URLS || "").split(",").map((url) => url.trim()).filter(Boolean),

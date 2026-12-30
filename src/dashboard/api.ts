@@ -71,6 +71,7 @@ import {
   readStoredCredentials,
   serializeCredentials,
 } from "@/services/aiAgent";
+import { resolveMultiBubbleConfig } from "@/services/bubbleSplitter";
 import {
   countMemoryScopes,
   exportConversation,
@@ -1114,6 +1115,7 @@ dashboardApi.get("/sessions/:sessionId/ai-config", async (c) => {
             enabled: ai.vision?.enabled ?? false,
             model: ai.vision?.model ?? "",
           },
+          multiBubble: resolveMultiBubbleConfig(ai.multiBubble),
           otpFilter: {
             enabled: ai.otpFilter?.enabled ?? false,
             ignoredSenders: ai.otpFilter?.ignoredSenders ?? [],
@@ -1133,6 +1135,7 @@ dashboardApi.get("/sessions/:sessionId/ai-config", async (c) => {
           agentUrl: config.ai.agentUrl,
           // The toggle is only usable when the operator configured an instance.
           webSearchAvailable: Boolean(config.searxng.baseUrl),
+          multiBubble: config.ai.multiBubble,
         },
       },
     });
@@ -1203,6 +1206,7 @@ dashboardApi.patch("/sessions/:sessionId/ai-config", async (c) => {
       memory: memoryPatch,
       webSearch: webSearchPatch,
       vision: visionPatch,
+      multiBubble: multiBubblePatch,
       otpFilter: otpFilterPatch,
       ...aiFields
     } = parsed.data.ai ?? {};
@@ -1225,6 +1229,19 @@ dashboardApi.patch("/sessions/:sessionId/ai-config", async (c) => {
     }
     if (visionPatch) {
       ai.vision = { ...(current.ai?.vision ?? {}), ...visionPatch };
+    }
+    if (multiBubblePatch) {
+      const mergedMultiBubble = { ...(current.ai?.multiBubble ?? {}), ...multiBubblePatch };
+      if (
+        mergedMultiBubble.delayMinMs !== undefined &&
+        mergedMultiBubble.delayMaxMs !== undefined &&
+        mergedMultiBubble.delayMinMs > mergedMultiBubble.delayMaxMs
+      ) {
+        const tmp = mergedMultiBubble.delayMinMs;
+        mergedMultiBubble.delayMinMs = mergedMultiBubble.delayMaxMs;
+        mergedMultiBubble.delayMaxMs = tmp;
+      }
+      ai.multiBubble = mergedMultiBubble;
     }
     if (otpFilterPatch) {
       ai.otpFilter = { ...(current.ai?.otpFilter ?? {}), ...otpFilterPatch };
@@ -1307,6 +1324,7 @@ dashboardApi.patch("/sessions/:sessionId/ai-config", async (c) => {
           retrieval: { enabled: ai.retrieval?.enabled !== false },
           memory: { model: ai.memory?.model ?? "" },
           webSearch: { enabled: ai.webSearch?.enabled ?? false },
+          multiBubble: resolveMultiBubbleConfig(ai.multiBubble),
         },
       },
     });

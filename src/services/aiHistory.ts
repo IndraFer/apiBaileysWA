@@ -18,6 +18,12 @@ export interface HistoryLimits {
   maxAgeMs: number;
   /** Character budget for the whole history block. 0 disables the budget. */
   maxChars: number;
+  /**
+   * Merge consecutive `fromMe` assistant bubbles sent within this gap (ms)
+   * into one turn so multi-bubble replies consume one history slot.
+   * Defaults to 30_000 ms; 0 disables coalescing.
+   */
+  coalesceAssistantGapMs?: number;
   /** Injectable clock for tests. */
   now?: number;
 }
@@ -27,13 +33,37 @@ export interface ChatTurn {
   content: string;
 }
 
+const DEFAULT_COALESCE_GAP_MS = 30_000;
+
 export function selectHistory(entries: HistoryEntry[], limits: HistoryLimits): ChatTurn[] {
   const now = limits.now ?? Date.now();
   const cutoff = limits.maxAgeMs > 0 ? now - limits.maxAgeMs : Number.NEGATIVE_INFINITY;
+  const coalesceGapMs = limits.coalesceAssistantGapMs ?? DEFAULT_COALESCE_GAP_MS;
 
-  const fresh = entries
+  const sorted = entries
     .filter((entry) => entry.text.length > 0 && entry.timestamp >= cutoff)
     .sort((a, b) => a.timestamp - b.timestamp);
+
+  // Coalesce consecutive assistant bubbles from the same turn into one entry.
+  const fresh: HistoryEntry[] = [];
+  for (const entry of sorted) {
+    const prev = fresh[fresh.length - 1];
+    if (
+      coalesceGapMs > 0 &&
+      prev &&
+      prev.fromMe &&
+      entry.fromMe &&
+      entry.timestamp - prev.timestamp <= coalesceGapMs
+    ) {
+      fresh[fresh.length - 1] = {
+        ...prev,
+        text: `${prev.text}\n\n${entry.text}`,
+        timestamp: entry.timestamp,
+      };
+      continue;
+    }
+    fresh.push(entry);
+  }
 
   // Walk from the newest backwards so the character budget keeps recent turns.
   const kept: HistoryEntry[] = [];

@@ -471,6 +471,48 @@
                 </small>
               </div>
             </div>
+            <label class="toggle-row">
+              <input type="checkbox" id="ai-multibubble-enabled" class="toggle-input" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-copy">
+                <strong>Humanized Multi-Bubble Replies</strong>
+                <small>Splits longer replies into natural sequential bubbles using <code>&lt;&lt;&lt;SPLIT&gt;&gt;&gt;</code> or safe paragraph breaks (keeps lists and code blocks intact).</small>
+              </span>
+            </label>
+            <div id="ai-multibubble-settings" class="hidden">
+              <div class="form-row cols-3">
+                <div class="form-group">
+                  <label for="ai-multibubble-target">Target Bubbles (~X)</label>
+                  <input id="ai-multibubble-target" class="input" type="number" min="2" max="6" step="1" value="3" />
+                </div>
+                <div class="form-group">
+                  <label for="ai-multibubble-delay-min">Delay Min (Sec)</label>
+                  <input id="ai-multibubble-delay-min" class="input" type="number" min="0.3" max="8" step="0.1" value="1" />
+                </div>
+                <div class="form-group">
+                  <label for="ai-multibubble-delay-max">Delay Max (Sec)</label>
+                  <input id="ai-multibubble-delay-max" class="input" type="number" min="0.3" max="8" step="0.1" value="3" />
+                </div>
+              </div>
+              <div class="form-row cols-2">
+                <div class="form-group">
+                  <label for="ai-multibubble-max-total">Max Total Delay (Sec)</label>
+                  <input id="ai-multibubble-max-total" class="input" type="number" min="1" max="15" step="0.5" value="10" />
+                </div>
+                <div class="form-group">
+                  <label for="ai-multibubble-fallback-chars">Fallback Split Min Chars</label>
+                  <input id="ai-multibubble-fallback-chars" class="input" type="number" min="80" max="2000" step="10" value="240" />
+                </div>
+              </div>
+              <label class="toggle-row">
+                <input type="checkbox" id="ai-multibubble-randomize" class="toggle-input" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <span class="toggle-copy">
+                  <strong>Randomize Bubble Count (~X)</strong>
+                  <small>Varies bubble count organically around ~X per reply so answers do not all send the same number of messages.</small>
+                </span>
+              </label>
+            </div>
           </div>
           <label class="toggle-row">
             <input type="checkbox" id="otp-filter-enabled" class="toggle-input" />
@@ -538,6 +580,14 @@
             <span class="toggle-copy">
               <strong>Fallback to Static Reply in Groups</strong>
               <small>Reply with the static auto reply when the AI cannot answer here: disabled, outside its window, or failed. Off by default. A fixed message repeated in a group is easy to identify as a bot and can be reported, so enable this only when you accept that risk.</small>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="group-reply-multibubble" class="toggle-input" />
+            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            <span class="toggle-copy">
+              <strong>Multi-Bubble Replies in Groups</strong>
+              <small>Allows humanized multi-bubble AI replies inside group chats. Off by default to keep group conversations concise; requires Humanized Multi-Bubble Replies to be enabled.</small>
             </span>
           </label>
           <label class="toggle-row">
@@ -677,6 +727,9 @@
       document.getElementById("ai-vision-enabled")?.addEventListener("change", () => {
         this.syncSendMessageUi();
       });
+      document.getElementById("ai-multibubble-enabled")?.addEventListener("change", () => {
+        this.syncMultiBubbleUi();
+      });
       document.getElementById("otp-filter-enabled")?.addEventListener("change", () => {
         this.syncOtpFilterUi();
       });
@@ -777,6 +830,21 @@
       const visionEnabled = document.getElementById("ai-vision-enabled");
       if (visionEnabled) visionEnabled.checked = Boolean(vision.enabled);
       set("ai-vision-model", vision.model || "");
+      const multiBubble = ai.multiBubble || data.defaults?.multiBubble || {};
+      const mbEnabled = document.getElementById("ai-multibubble-enabled");
+      if (mbEnabled) mbEnabled.checked = Boolean(multiBubble.enabled);
+      set("ai-multibubble-target", multiBubble.targetBubbles ?? 3);
+      set("ai-multibubble-delay-min", Number(((multiBubble.delayMinMs ?? 1000) / 1000).toFixed(1)));
+      set("ai-multibubble-delay-max", Number(((multiBubble.delayMaxMs ?? 3000) / 1000).toFixed(1)));
+      set(
+        "ai-multibubble-max-total",
+        Number(((multiBubble.maxTotalDelayMs ?? 10000) / 1000).toFixed(1)),
+      );
+      set("ai-multibubble-fallback-chars", multiBubble.fallbackMinChars ?? 240);
+      const mbRandomize = document.getElementById("ai-multibubble-randomize");
+      if (mbRandomize) mbRandomize.checked = multiBubble.randomize !== false;
+      const mbGroup = document.getElementById("group-reply-multibubble");
+      if (mbGroup) mbGroup.checked = Boolean(multiBubble.allowInGroups);
       const otpFilter = ai.otpFilter || {};
       const otpEnabled = document.getElementById("otp-filter-enabled");
       if (otpEnabled) otpEnabled.checked = Boolean(otpFilter.enabled);
@@ -818,6 +886,7 @@
       }
       this.syncGroupMemoryUi();
       this.syncSendMessageUi();
+      this.syncMultiBubbleUi();
       this.syncOtpFilterUi();
       this.syncGroupReplyUi();
 
@@ -865,6 +934,14 @@
             ? "The current conversation is always allowed. Add recipients above to let the model contact other chats. Group sends still obey ALLOW_GROUP_SEND; rate limit is enforced server-side."
             : "The model may contact any number or JID the customer names; the current conversation is the default when no receiver is given. Group sends still obey ALLOW_GROUP_SEND; rate limit is enforced server-side.";
       }
+    },
+
+    /** Keep multi-bubble fields and group toggle consistent. */
+    syncMultiBubbleUi() {
+      const enabled = Boolean(document.getElementById("ai-multibubble-enabled")?.checked);
+      document.getElementById("ai-multibubble-settings")?.classList.toggle("hidden", !enabled);
+      const groupToggle = document.getElementById("group-reply-multibubble");
+      if (groupToggle) groupToggle.disabled = !enabled;
     },
 
     /** Keep the OTP/filter fields consistent with their toggles. */
@@ -1076,6 +1153,36 @@
             enabled: Boolean(document.getElementById("ai-vision-enabled")?.checked),
             model: value("ai-vision-model"),
           },
+          multiBubble: (() => {
+            const enabled = Boolean(document.getElementById("ai-multibubble-enabled")?.checked);
+            let delayMinMs = Math.min(
+              Math.max(Math.round(num("ai-multibubble-delay-min", 1) * 1000), 300),
+              8000,
+            );
+            let delayMaxMs = Math.min(
+              Math.max(Math.round(num("ai-multibubble-delay-max", 3) * 1000), 300),
+              8000,
+            );
+            if (delayMinMs > delayMaxMs) [delayMinMs, delayMaxMs] = [delayMaxMs, delayMinMs];
+            return {
+              enabled,
+              targetBubbles: Math.min(Math.max(Math.round(num("ai-multibubble-target", 3)), 2), 6),
+              randomize: Boolean(document.getElementById("ai-multibubble-randomize")?.checked),
+              delayMinMs,
+              delayMaxMs,
+              maxTotalDelayMs: Math.min(
+                Math.max(Math.round(num("ai-multibubble-max-total", 10) * 1000), 1000),
+                15000,
+              ),
+              fallbackMinChars: Math.min(
+                Math.max(Math.round(num("ai-multibubble-fallback-chars", 240)), 80),
+                2000,
+              ),
+              allowInGroups: enabled
+                ? Boolean(document.getElementById("group-reply-multibubble")?.checked)
+                : Boolean(state.config?.ai?.multiBubble?.allowInGroups),
+            };
+          })(),
           otpFilter: {
             enabled: Boolean(document.getElementById("otp-filter-enabled")?.checked),
             ignoredSenders: value("otp-ignored-senders")

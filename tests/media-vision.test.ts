@@ -4,6 +4,7 @@ import {
   requestPlainCompletion,
   type ResolvedAiConfig,
 } from "@/services/aiAgent";
+import { resolveMultiBubbleConfig } from "@/services/bubbleSplitter";
 import { extractMediaInfo, mediaDescriptor } from "@/services/inboundMedia";
 import { collectLinkContext, extractUrls } from "@/services/linkPreview";
 
@@ -37,6 +38,7 @@ const baseAi: ResolvedAiConfig = {
   memory: { model: "" },
   webSearch: { enabled: false },
   vision: { enabled: true, model: "vision-model" },
+  multiBubble: resolveMultiBubbleConfig(),
 };
 
 test("media descriptors keep captionless media eligible for the AI", () => {
