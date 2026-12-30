@@ -141,6 +141,12 @@ export class HumanTakeoverError extends Error {
   }
 }
 
+class AutomaticReplyCancelledError extends Error {
+  constructor() {
+    super("Automatic reply was cancelled before sending");
+  }
+}
+
 const LOGGER_OMIT_KEYS = [
   "qr",
   "qrDataUrl",
@@ -2226,6 +2232,7 @@ export class BaileysConnection {
       conversationId?: string;
       startedAt?: number;
       simulateTyping?: boolean;
+      canSend?: () => boolean;
     },
   ) {
     return this.sendMessage(receiver, message, {
@@ -2233,6 +2240,7 @@ export class BaileysConnection {
       simulateTyping: options?.simulateTyping,
       automaticFor: options?.conversationId ?? receiver,
       automaticStartedAt: options?.startedAt ?? Date.now(),
+      canSendAutomatically: options?.canSend,
     });
   }
 
@@ -2241,7 +2249,7 @@ export class BaileysConnection {
     text: string,
     quoted: WAMessage,
     startedAt?: number,
-    options?: { quote?: boolean; simulateTyping?: boolean },
+    options?: { quote?: boolean; simulateTyping?: boolean; canSend?: () => boolean },
   ): Promise<WAMessage | null> {
     try {
       const sent = await this.sendAutomaticMessage(
@@ -2252,11 +2260,13 @@ export class BaileysConnection {
           conversationId: quoted.key.remoteJidAlt ?? undefined,
           startedAt,
           simulateTyping: options?.simulateTyping,
+          canSend: options?.canSend,
         },
       );
       return sent ?? null;
     } catch (error) {
-      if (error instanceof HumanTakeoverError) return null;
+      if (error instanceof HumanTakeoverError || error instanceof AutomaticReplyCancelledError)
+        return null;
       throw error;
     }
   }
@@ -2316,8 +2326,10 @@ export class BaileysConnection {
     );
     const shouldSimulateTyping = this.options.simulateTyping ?? config.simulation.typingBeforeSend;
 
+    const abort = new AbortController();
+    const deliverySocket = this.socket;
     const canContinueBubble = (): boolean => {
-      if (!this.isConnected) return false;
+      if (abort.signal.aborted || !this.isConnected || this.socket !== deliverySocket) return false;
       if (checkJids.some((jid) => this.aiRouter.isPaused(jid) || this.aiRouter.hasPending(jid))) {
         return false;
       }
@@ -2332,7 +2344,6 @@ export class BaileysConnection {
       return true;
     };
 
-    const abort = new AbortController();
     for (const jid of checkJids) {
       let set = this.activeDeliveryAborts.get(jid);
       if (!set) {
@@ -2415,24 +2426,17 @@ export class BaileysConnection {
 
         let sentMsg: WAMessage | null;
         try {
-          sentMsg =
-            i === 0
-              ? await this.sendAutomaticReplyResult(
-                  conversationId,
-                  plan.bubbles[i],
-                  lastMessage,
-                  startedAt,
-                )
-              : await this.sendAutomaticReplyResult(
-                  conversationId,
-                  plan.bubbles[i],
-                  lastMessage,
-                  startedAt,
-                  {
-                    quote: false,
-                    simulateTyping: false,
-                  },
-                );
+          sentMsg = await this.sendAutomaticReplyResult(
+            conversationId,
+            plan.bubbles[i],
+            lastMessage,
+            startedAt,
+            {
+              canSend: canContinueBubble,
+              quote: i === 0,
+              simulateTyping: i === 0 ? undefined : false,
+            },
+          );
         } catch (error) {
           plan.parts.set(i, "uncertain");
           plan.closed = true;
@@ -2442,7 +2446,7 @@ export class BaileysConnection {
         if (!sentMsg) {
           plan.closed = true;
           logger.debug(
-            "[%s] Stopping multi-bubble reply to %s after part %d/%d: superseded by human",
+            "[%s] Stopping multi-bubble reply to %s at part %d/%d: cancelled or no message returned",
             this.sessionId,
             conversationId,
             i + 1,
@@ -2501,17 +2505,19 @@ export class BaileysConnection {
       pauseReplies?: false;
       automaticFor?: string;
       automaticStartedAt?: number;
+      canSendAutomatically?: () => boolean;
     },
   ) {
-    const checkTakeover = () => {
+    const checkAutomaticSend = () => {
       if (!options?.automaticFor) return;
+      if (options.canSendAutomatically?.() === false) throw new AutomaticReplyCancelledError();
       this.assertAutomationAllowed(options.automaticFor, receiver);
       if (options.automaticStartedAt === undefined) return;
       const { resolvedAt } = this.handoverFor([options.automaticFor, receiver]);
       if (resolvedAt && resolvedAt >= options.automaticStartedAt)
         throw new HumanTakeoverError(null);
     };
-    checkTakeover();
+    checkAutomaticSend();
     const shouldSimulateTyping =
       options?.simulateTyping ?? this.options.simulateTyping ?? config.simulation.typingBeforeSend;
     const hz = config.humanize;
@@ -2614,7 +2620,7 @@ export class BaileysConnection {
 
     // Typing and pacing both await. Re-check immediately before handing off
     // to Baileys; operator and transactional sends have no automation scope.
-    checkTakeover();
+    checkAutomaticSend();
     const sendStartedAt = Date.now();
     try {
       const socket = this.safeSocket();

@@ -79,8 +79,19 @@ function createConnectionFixture(
 
   const internal = session as unknown as {
     _isConnected: boolean;
-    socket: unknown;
+    socket: {
+      authState: { creds: { me: { id: string } } };
+      destroy: () => Promise<void>;
+      presenceSubscribe: () => Promise<void>;
+      sendPresenceUpdate: (type: string, jid: string) => Promise<void>;
+      sendMessage: (
+        jid: string,
+        content: { text?: string },
+        options?: { quoted?: WAMessage; messageId?: string },
+      ) => Promise<WAMessage>;
+    };
     aiRouter: ConversationRouter;
+    signalAiWorking: () => Promise<boolean>;
     deliverAiReply: (
       conversationId: string,
       text: string,
@@ -393,14 +404,14 @@ describe("BaileysConnection multi-bubble delivery", () => {
           usage: { prompt_tokens: 15, completion_tokens: 12 },
         }),
         { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+      )) as unknown as typeof fetch;
 
     const { id, phone, session, internal, sent } = createConnectionFixture();
     // Inject an API key so generateAgentReply proceeds
     session.updateOptions({
       ai: {
         ...session.getOptions().ai,
-        credentials: encryptSecret(serializeCredentials("sk-test", {})),
+        credentials: encryptSecret(serializeCredentials("sk-test", {})) ?? undefined,
       },
     });
 
@@ -434,7 +445,7 @@ describe("BaileysConnection multi-bubble delivery", () => {
       routing: { batchIdleMs: 30, batchMaxWaitMs: 60, maxBatchMessages: 8 },
       ai: {
         ...session.getOptions().ai,
-        credentials: encryptSecret(serializeCredentials("sk-test", {})),
+        credentials: encryptSecret(serializeCredentials("sk-test", {})) ?? undefined,
       },
     });
 
@@ -456,23 +467,21 @@ describe("BaileysConnection multi-bubble delivery", () => {
       messageTimestamp: Math.floor(Date.now() / 1000) + 1,
     };
 
-    const origSend = (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> })
-      .sendMessage;
-    (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage =
-      async (jid: string, content: { text?: string }, options?: { messageId?: string }) => {
-        const res = (await origSend(jid, content, options)) as WAMessage;
-        saveToStore(session, {
-          key: { id: res.key.id, remoteJid: jid, fromMe: true },
-          message: { conversation: content.text ?? "" },
-          messageTimestamp: Math.floor(Date.now() / 1000) + sent.length,
-        });
-        if (sent.length === 1) {
-          // Follow-up arrives right after bubble 1 is sent while turn 1 is still flushing.
-          saveToStore(session, msg2);
-          internal.aiRouter.enqueue(phone, ["Maksud saya yang ukuran XL."], msg2);
-        }
-        return res;
-      };
+    const origSend = internal.socket.sendMessage;
+    internal.socket.sendMessage = async (jid, content, options) => {
+      const res = await origSend(jid, content, options);
+      saveToStore(session, {
+        key: { id: res.key.id, remoteJid: jid, fromMe: true },
+        message: { conversation: content.text ?? "" },
+        messageTimestamp: Math.floor(Date.now() / 1000) + sent.length,
+      });
+      if (sent.length === 1) {
+        // Follow-up arrives right after bubble 1 is sent while turn 1 is still flushing.
+        saveToStore(session, msg2);
+        internal.aiRouter.enqueue(phone, ["Maksud saya yang ukuran XL."], msg2);
+      }
+      return res;
+    };
 
     spyOn(internal, "generateAiReply").mockImplementation(async (input) => {
       const history = internal.buildHistory(input.conversationId, input.texts);
@@ -504,6 +513,85 @@ describe("BaileysConnection multi-bubble delivery", () => {
     expect(recordedTurns[1]?.history.some((h) => h.content.includes("Bisa, Kak."))).toBe(true);
     expect(recordedTurns[1]?.history.some((h) => h.content.includes("ukuran M"))).toBe(false);
   });
+
+  test("cancels the first bubble when a follow-up queues during simulated typing", async () => {
+    const { humanize, simulation } = config;
+    const savedHumanize = { ...humanize };
+    const savedSimulation = { ...simulation };
+    Object.assign(humanize, { thinkMinMs: 0, typingProportional: false, presenceDedupeMs: 0 });
+    Object.assign(simulation, { typingDelayMinMs: 20, typingDelayMaxMs: 20 });
+    cleanups.push(() => {
+      Object.assign(humanize, savedHumanize);
+      Object.assign(simulation, savedSimulation);
+    });
+
+    const revisedSent = Promise.withResolvers<void>();
+    let injected = false;
+    const { phone, session, internal, sent } = createConnectionFixture({
+      simulateTyping: true,
+      onPresence: (type) => {
+        if (type !== "composing" || injected) return;
+        injected = true;
+        internal.aiRouter.enqueue(phone, ["Maksud saya XL"], inboundMsg(phone, "typing-m2"));
+      },
+      onSend: (_jid, content) => {
+        if ((content as { text: string }).text === "Untuk ukuran XL ready.") revisedSent.resolve();
+      },
+    });
+    session.updateOptions({
+      routing: { batchIdleMs: 25, batchMaxWaitMs: 60, maxBatchMessages: 8 },
+      ai: {
+        ...session.getOptions().ai,
+        credentials: encryptSecret(serializeCredentials("sk-test", {})) ?? undefined,
+      },
+    });
+    // Trigger the correction during outbound typing, not generation presence.
+    spyOn(internal, "signalAiWorking").mockResolvedValue(false);
+    spyOn(internal, "generateAiReply").mockImplementation(async ({ texts }) => ({
+      ok: true,
+      text: texts.includes("Maksud saya XL")
+        ? "Untuk ukuran XL ready."
+        : "Untuk ukuran M ready. <<<SPLIT>>> Mau pesan?",
+    }));
+    internal.aiRouter.enqueue(phone, ["Apakah tersedia?"], inboundMsg(phone, "typing-m1"));
+    await revisedSent.promise;
+    expect(injected).toBe(true);
+    expect(sent.map(({ content }) => (content as { text: string }).text)).toEqual([
+      "Untuk ukuran XL ready.",
+    ]);
+  });
+
+  test.each(["follow-up", "socket replacement"] as const)(
+    "cancels a later bubble when %s happens during outbound pacing",
+    async (cause) => {
+      const { globalPacingMinMs, globalPacingMaxMs } = config.humanize;
+      config.humanize.globalPacingMinMs = 20;
+      config.humanize.globalPacingMaxMs = 20;
+      cleanups.push(() => {
+        Object.assign(config.humanize, { globalPacingMinMs, globalPacingMaxMs });
+      });
+      const { phone, session, internal, sent } = createConnectionFixture();
+      const send = session.sendAutomaticMessage.bind(session);
+      const originalSocket = internal.socket;
+      const spy = spyOn(session, "sendAutomaticMessage").mockImplementation((jid, content, options) => {
+        const result = send(jid, content, options);
+        if ("text" in content && content.text === "Old details") {
+          // send() has entered its pacing wait but has not touched the socket.
+          if (cause === "follow-up") {
+            internal.aiRouter.enqueue(phone, ["Correction"], inboundMsg(phone, "pace-m2"));
+          } else {
+            internal.socket = { ...originalSocket };
+          }
+        }
+        return result;
+      });
+      const message = inboundMsg(phone, "pace-m1");
+      await internal.deliverAiReply(phone, "First bubble <<<SPLIT>>> Old details", message);
+      await internal.deliverAiReply(phone, "First bubble <<<SPLIT>>> Old details", message);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(sent.map(({ content }) => (content as { text: string }).text)).toEqual(["First bubble"]);
+    },
+  );
 
   test("does not cancel multi-bubble group reply on non-triggering group chatter", async () => {
     const groupJid = "120363000000000001@g.us";
@@ -640,19 +728,17 @@ describe("BaileysConnection multi-bubble delivery", () => {
       },
     });
     const baseTs = Math.floor(Date.now() / 1000) - 20;
-    const origSend = (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> })
-      .sendMessage;
+    const origSend = internal.socket.sendMessage;
     let idx = 0;
-    (internal.socket as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage =
-      async (jid: string, content: { text?: string }, options?: { messageId?: string }) => {
-        const res = (await origSend(jid, content, options)) as WAMessage;
-        saveToStore(session, {
-          key: { id: res.key.id, remoteJid: jid, fromMe: true },
-          message: { conversation: content.text ?? "" },
-          messageTimestamp: baseTs + idx++,
-        });
-        return res;
-      };
+    internal.socket.sendMessage = async (jid, content, options) => {
+      const res = await origSend(jid, content, options);
+      saveToStore(session, {
+        key: { id: res.key.id, remoteJid: jid, fromMe: true },
+        message: { conversation: content.text ?? "" },
+        messageTimestamp: baseTs + idx++,
+      });
+      return res;
+    };
 
     await internal.deliverAiReply(
       phone,
