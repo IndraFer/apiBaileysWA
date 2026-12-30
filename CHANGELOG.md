@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.3.4] - 2026-12-30
+
+### Fixed
+
+- suppress typing after reply cancellation
+
 ## [4.3.3] - 2026-12-30
 
 ### Fixed
