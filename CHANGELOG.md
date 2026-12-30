@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-30
+
+### Added
+
+- add humanized multi-bubble auto-reply with randomized target and settings
+
 ## [4.2.3] - 2026-12-27
 
 ### Changed
