@@ -573,25 +573,139 @@ describe("BaileysConnection multi-bubble delivery", () => {
       const { phone, session, internal, sent } = createConnectionFixture();
       const send = session.sendAutomaticMessage.bind(session);
       const originalSocket = internal.socket;
-      const spy = spyOn(session, "sendAutomaticMessage").mockImplementation((jid, content, options) => {
-        const result = send(jid, content, options);
-        if ("text" in content && content.text === "Old details") {
-          // send() has entered its pacing wait but has not touched the socket.
-          if (cause === "follow-up") {
-            internal.aiRouter.enqueue(phone, ["Correction"], inboundMsg(phone, "pace-m2"));
-          } else {
-            internal.socket = { ...originalSocket };
+      const spy = spyOn(session, "sendAutomaticMessage").mockImplementation(
+        (jid, content, options) => {
+          const result = send(jid, content, options);
+          if ("text" in content && content.text === "Old details") {
+            // send() has entered its pacing wait but has not touched the socket.
+            if (cause === "follow-up") {
+              internal.aiRouter.enqueue(phone, ["Correction"], inboundMsg(phone, "pace-m2"));
+            } else {
+              internal.socket = { ...originalSocket };
+            }
           }
-        }
-        return result;
-      });
+          return result;
+        },
+      );
       const message = inboundMsg(phone, "pace-m1");
       await internal.deliverAiReply(phone, "First bubble <<<SPLIT>>> Old details", message);
       await internal.deliverAiReply(phone, "First bubble <<<SPLIT>>> Old details", message);
       expect(spy).toHaveBeenCalledTimes(2);
-      expect(sent.map(({ content }) => (content as { text: string }).text)).toEqual(["First bubble"]);
+      expect(sent.map(({ content }) => (content as { text: string }).text)).toEqual([
+        "First bubble",
+      ]);
     },
   );
+
+  test("aborts think delay immediately without emitting composing presence", async () => {
+    const { humanize, simulation } = config;
+    const savedHumanize = { ...humanize };
+    const savedSimulation = { ...simulation };
+    Object.assign(humanize, {
+      thinkMinMs: 2000,
+      thinkMaxMs: 2000,
+      typingProportional: false,
+      presenceDedupeMs: 0,
+    });
+    Object.assign(simulation, { typingDelayMinMs: 2000, typingDelayMaxMs: 2000 });
+    cleanups.push(() => {
+      Object.assign(humanize, savedHumanize);
+      Object.assign(simulation, savedSimulation);
+    });
+
+    const { id, phone, internal, sent, presences } = createConnectionFixture({
+      simulateTyping: true,
+    });
+    const timer = setTimeout(() => {
+      setTakeover(id, phone, Date.now() + 60_000, "agent");
+      // Abort the active delivery wait immediately as pauseAutomation would.
+      (
+        internal as unknown as { abortActiveDelivery: (jids: string[]) => void }
+      ).abortActiveDelivery([phone]);
+    }, 30);
+    cleanups.push(() => clearTimeout(timer));
+
+    const started = Date.now();
+    await internal.deliverAiReply(
+      phone,
+      "Bubble 1 <<<SPLIT>>> Bubble 2",
+      inboundMsg(phone, "think-1"),
+    );
+    const elapsedMs = Date.now() - started;
+
+    expect(elapsedMs).toBeLessThan(600);
+    expect(sent).toHaveLength(0);
+    expect(presences.some((p) => p.type === "composing")).toBe(false);
+  });
+
+  test("wakes up immediately during typing and skips global pacing on follow-up", async () => {
+    const { humanize, simulation } = config;
+    const savedHumanize = { ...humanize };
+    const savedSimulation = { ...simulation };
+    Object.assign(humanize, {
+      thinkMinMs: 0,
+      thinkMaxMs: 0,
+      typingProportional: false,
+      presenceDedupeMs: 0,
+      globalPacingMinMs: 2000,
+      globalPacingMaxMs: 2000,
+    });
+    Object.assign(simulation, { typingDelayMinMs: 2000, typingDelayMaxMs: 2000 });
+    cleanups.push(() => {
+      Object.assign(humanize, savedHumanize);
+      Object.assign(simulation, savedSimulation);
+    });
+
+    const revisedSent = Promise.withResolvers<void>();
+    let injected = false;
+    const { phone, session, internal, sent, presences } = createConnectionFixture({
+      simulateTyping: true,
+      onPresence: (type) => {
+        if (type !== "composing" || injected) return;
+        injected = true;
+        // Turn 1 enters long typing; enqueue follow-up immediately.
+        setTimeout(() => {
+          internal.aiRouter.enqueue(phone, ["Maksud saya XL"], inboundMsg(phone, "fast-m2"));
+        }, 20);
+      },
+      onSend: (_jid, content) => {
+        if ((content as { text: string }).text === "Untuk ukuran XL ready.") {
+          // Restore short pacing so turn 2 sends fast.
+          revisedSent.resolve();
+        }
+      },
+    });
+    session.updateOptions({
+      routing: { batchIdleMs: 25, batchMaxWaitMs: 60, maxBatchMessages: 8 },
+      ai: {
+        ...session.getOptions().ai,
+        credentials: encryptSecret(serializeCredentials("sk-test", {})) ?? undefined,
+      },
+    });
+    spyOn(internal, "signalAiWorking").mockResolvedValue(false);
+    spyOn(internal, "generateAiReply").mockImplementation(async ({ texts }) => {
+      if (texts.includes("Maksud saya XL")) {
+        humanize.globalPacingMinMs = 0;
+        humanize.globalPacingMaxMs = 0;
+        simulation.typingDelayMinMs = 10;
+        simulation.typingDelayMaxMs = 10;
+        return { ok: true, text: "Untuk ukuran XL ready." };
+      }
+      return { ok: true, text: "Untuk ukuran M ready. <<<SPLIT>>> Mau pesan?" };
+    });
+
+    const started = Date.now();
+    internal.aiRouter.enqueue(phone, ["Apakah tersedia?"], inboundMsg(phone, "fast-m1"));
+    await revisedSent.promise;
+    const elapsedMs = Date.now() - started;
+
+    expect(injected).toBe(true);
+    expect(elapsedMs).toBeLessThan(800);
+    expect(presences.some((p) => p.type === "paused")).toBe(true);
+    expect(sent.map(({ content }) => (content as { text: string }).text)).toEqual([
+      "Untuk ukuran XL ready.",
+    ]);
+  });
 
   test("does not cancel multi-bubble group reply on non-triggering group chatter", async () => {
     const groupJid = "120363000000000001@g.us";

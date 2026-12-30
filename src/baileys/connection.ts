@@ -2233,6 +2233,7 @@ export class BaileysConnection {
       startedAt?: number;
       simulateTyping?: boolean;
       canSend?: () => boolean;
+      signal?: AbortSignal;
     },
   ) {
     return this.sendMessage(receiver, message, {
@@ -2241,6 +2242,7 @@ export class BaileysConnection {
       automaticFor: options?.conversationId ?? receiver,
       automaticStartedAt: options?.startedAt ?? Date.now(),
       canSendAutomatically: options?.canSend,
+      automaticSignal: options?.signal,
     });
   }
 
@@ -2249,7 +2251,12 @@ export class BaileysConnection {
     text: string,
     quoted: WAMessage,
     startedAt?: number,
-    options?: { quote?: boolean; simulateTyping?: boolean; canSend?: () => boolean },
+    options?: {
+      quote?: boolean;
+      simulateTyping?: boolean;
+      canSend?: () => boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<WAMessage | null> {
     try {
       const sent = await this.sendAutomaticMessage(
@@ -2261,6 +2268,7 @@ export class BaileysConnection {
           startedAt,
           simulateTyping: options?.simulateTyping,
           canSend: options?.canSend,
+          signal: options?.signal,
         },
       );
       return sent ?? null;
@@ -2433,6 +2441,7 @@ export class BaileysConnection {
             startedAt,
             {
               canSend: canContinueBubble,
+              signal: abort.signal,
               quote: i === 0,
               simulateTyping: i === 0 ? undefined : false,
             },
@@ -2506,6 +2515,7 @@ export class BaileysConnection {
       automaticFor?: string;
       automaticStartedAt?: number;
       canSendAutomatically?: () => boolean;
+      automaticSignal?: AbortSignal;
     },
   ) {
     const checkAutomaticSend = () => {
@@ -2516,6 +2526,16 @@ export class BaileysConnection {
       const { resolvedAt } = this.handoverFor([options.automaticFor, receiver]);
       if (resolvedAt && resolvedAt >= options.automaticStartedAt)
         throw new HumanTakeoverError(null);
+    };
+    const waitAutomatic = async (ms: number): Promise<void> => {
+      if (ms <= 0) return;
+      const signal = options?.automaticSignal;
+      if (!signal) {
+        await delay(ms);
+        return;
+      }
+      if (signal.aborted) return;
+      await sleepWithSignal(ms, undefined, { signal }).catch(() => undefined);
     };
     checkAutomaticSend();
     const shouldSimulateTyping =
@@ -2530,7 +2550,8 @@ export class BaileysConnection {
         if (thinkMin > 0) {
           const thinkMs = Math.floor(Math.random() * (thinkMax - thinkMin) + thinkMin);
           logger.debug("[%s] Humanize think gap %dms → %s", this.sessionId, thinkMs, receiver);
-          await delay(thinkMs);
+          await waitAutomatic(thinkMs);
+          checkAutomaticSend();
         }
 
         // Typing duration: proportional to reply length when enabled, otherwise
@@ -2577,18 +2598,22 @@ export class BaileysConnection {
               hz.presenceStartMinMs,
               hz.presenceStartMaxMs,
             );
-            if (startGap > 0) await delay(startGap);
+            if (startGap > 0) {
+              await waitAutomatic(startGap);
+              checkAutomaticSend();
+            }
           }
           // Subscribe to presence & send "composing" indicator
           await this.safeSocket().presenceSubscribe(receiver);
           await this.sendPresenceUpdate("composing", receiver, { internalTyping: true });
 
           logger.debug("[%s] Simulating typing for %dms to %s", this.sessionId, delayMs, receiver);
-          await delay(delayMs);
+          await waitAutomatic(delayMs);
 
           // Clear composing indicator
           await this.sendPresenceUpdate("paused", receiver);
           this.lastComposingAt.set(receiver, Date.now());
+          checkAutomaticSend();
         } else {
           // Still wait a plausible typing duration, but no bubble re-toggle.
           logger.debug(
@@ -2597,9 +2622,13 @@ export class BaileysConnection {
             delayMs,
             receiver,
           );
-          await delay(delayMs);
+          await waitAutomatic(delayMs);
+          checkAutomaticSend();
         }
       } catch (err) {
+        if (err instanceof HumanTakeoverError || err instanceof AutomaticReplyCancelledError) {
+          throw err;
+        }
         logger.warn(
           "[%s] Typing simulation error (non-fatal): %s",
           this.sessionId,
@@ -2615,7 +2644,7 @@ export class BaileysConnection {
     if (paceMin > 0 && paceMax >= paceMin) {
       const paceMs = Math.floor(Math.random() * (paceMax - paceMin) + paceMin);
       logger.debug("[%s] Global pacing gap %dms", this.sessionId, paceMs);
-      await delay(paceMs);
+      await waitAutomatic(paceMs);
     }
 
     // Typing and pacing both await. Re-check immediately before handing off
